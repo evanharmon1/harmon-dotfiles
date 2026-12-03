@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.21.0](https://github.com/evanharmon1/harmon-dotfiles/compare/v0.20.2...v0.21.0) (2026-12-03)
+
+
+### Features
+
+* **cleanup:** add interactive disk-cleanup level 4 and the Gradle cache ([#183](https://github.com/evanharmon1/harmon-dotfiles/issues/183)) ([89eedd4](https://github.com/evanharmon1/harmon-dotfiles/commit/89eedd4ce229e20e551c1b2d1db839576c2ef72e))
+* **cleanup:** tiered Mac disk cleanup script and clean:disk tasks ([#179](https://github.com/evanharmon1/harmon-dotfiles/issues/179)) ([c9e94fb](https://github.com/evanharmon1/harmon-dotfiles/commit/c9e94fbe507bf7c85041673389484620aec62db2))
+
 ## [0.20.2](https://github.com/evanharmon1/harmon-dotfiles/compare/v0.20.1...v0.20.2) (2026-11-22)
 
 
