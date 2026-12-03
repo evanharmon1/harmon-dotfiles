@@ -555,7 +555,13 @@ DOCKER_SOCK="$live_sock" run_cleanup "$case" --level 4 --yes
 called "tmutil deletelocalsnapshots 2026-11-30-120000"
 called "tmutil deletelocalsnapshots 2026-12-01-000000"
 called "xcrun simctl runtime delete --notUsedSinceDays 90"
-[ "$docker_live" -eq 0 ] || called "docker --context fake container rm c0ffee01"
+if [ "$docker_live" -eq 1 ]; then
+    called "docker --context fake container rm c0ffee01"
+    # The images those containers alone used are pruned after they go.
+    [ "$(grep -n -- 'image prune --all --force' "$calls" | tail -n 1 | cut -d: -f1)" -gt \
+        "$(grep -n -- 'container rm c0ffee01' "$calls" | cut -d: -f1)" ] ||
+        fail "[$case] no image prune after the container removal"$'\n'"$(cat "$calls")"
+fi
 not_called 'os\.update|deletelocalsnapshots /|thinlocalsnapshots|sudo'
 not_called 'volume|system prune|container prune|rm (-f|-v|--force|--volumes)|WARNING'
 gone "$OC_DOWNLOADER/old.part"
@@ -619,6 +625,8 @@ for f in pty.openpty(): os.close(f)' 2>/dev/null; then
     [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
     called "tmutil deletelocalsnapshots 2026-12-01-000000"
     not_called 'simctl runtime delete|container rm'
+    [ "$docker_live" -eq 0 ] || [ "$(grep -c -- 'image prune --all' "$calls")" -eq 1 ] ||
+        fail "[$case] answering no to containers still re-pruned images"
     gone "$OC_SESSION/CFNetworkDownload_old.tmp"
     grep -q 'skipped (answered no)' <<<"$out" || fail "[$case] a no was not honoured visibly"
     [ "$(grep -c 'Proceed? \[y/N\]' <<<"$out")" -ge 3 ] || fail "[$case] expected a prompt per step"$'\n'"$out"

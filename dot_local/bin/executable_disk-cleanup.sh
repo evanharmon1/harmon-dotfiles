@@ -694,6 +694,8 @@ l3_steam() {
 # which may be one a `docker run` is still setting up), removed by the exact
 # IDs that were listed, without -f (a container started since then is refused)
 # and without -v (anonymous volumes stay; named volumes are never touched).
+# Level 3's image prune ran while these containers still held their images, so
+# the images they alone used are pruned again once they are gone.
 l4_docker_containers() {
     local listing ids
     docker_ready || return 0
@@ -710,10 +712,11 @@ l4_docker_containers() {
         return 0
     fi
     printf '%s\n' "$listing" | awk -F'\t' '$1 ~ /^[0-9a-f]+$/ { printf "      %s  (%s; %s)\n", $2, $3, $4 }'
-    ask "removes the stopped containers listed above and anything written inside them; volumes are kept, and a devcontainer is recreated (re-running its setup) on next open" ||
+    ask "removes the stopped containers listed above, anything written inside them, and then the images no container uses any more; volumes are kept, and a devcontainer is recreated (re-running its setup and image pull) on next open" ||
         return 0
     # shellcheck disable=SC2086 # one word per listed container ID (hex only)
     run docker --context "$DOCKER_CTX" container rm $ids
+    run docker --context "$DOCKER_CTX" image prune --all --force
     return 0
 }
 

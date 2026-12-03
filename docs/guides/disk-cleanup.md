@@ -57,7 +57,7 @@ to run unattended. Only level 4 asks anything.
 
    | Step | What it deletes | Cost to get it back |
    | --- | --- | --- |
-   | Docker containers | Stopped (exited or dead) containers, by the IDs it listed. Never with `-f`, never volumes. | Anything written inside them is gone. A devcontainer is recreated, and its setup re-runs, on next open. |
+   | Docker containers | Stopped (exited or dead) containers, by the IDs it listed, then the images no container uses any more. Never with `-f`, never volumes. | Anything written inside them is gone. A devcontainer is recreated, and its setup re-runs, on next open. |
    | Time Machine | Local snapshots named `com.apple.TimeMachine.<date>.local`, one `tmutil deletelocalsnapshots <date>` each, without `sudo`. | Files deleted since a snapshot can no longer be restored from this Mac. Backups on a Time Machine disk are untouched. |
    | Simulator runtimes | Runtimes that `xcrun simctl runtime delete --notUsedSinceDays 90` selects. Its `--dry-run` list is shown first. | Simulators that use a deleted runtime, with their installed apps and data, become unavailable, and the next cleanup's level 1 deletes them. Xcode re-downloads a runtime (several GB) when needed. |
    | Overcast | Unfinished episode downloads older than 7 days, while Overcast is quit. | An episode re-downloads if you play it. Downloaded episodes and Overcast's database are kept. |
