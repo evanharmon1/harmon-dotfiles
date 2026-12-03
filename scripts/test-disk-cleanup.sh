@@ -54,6 +54,7 @@ case "$1 ${2:-}" in
 "context inspect") printf 'unix://%s\n' "$DOCKER_SOCK"; exit 0 ;;
 "context show") echo fake; exit 0 ;;
 "info "*) exit 0 ;;
+"buildx version") exit 0 ;;
 esac
 printf 'docker %s\n' "$all" >>"$CALLS"
 exit 0
@@ -69,7 +70,8 @@ EOF
 # Mirrors macOS pgrep: without -a it excludes its own ancestors, so launchd
 # (everyone's ancestor) is found only with -a, and never when PGREP_HIDDEN=1.
 # -x <name> matches names in PGREP_RUNNING (comma-separated); -f <pattern>
-# matches substrings of the command lines in PGREP_CMDLINES (comma-separated).
+# matches substrings of the command lines in PGREP_CMDLINES (comma-separated),
+# and of PGREP_ANCESTOR_CMDLINES (our ancestors) only with -a.
 cat >"$bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
 ancestors=0 full=0
@@ -83,6 +85,9 @@ done
 target="${1:-}"
 if [ "$full" = 1 ]; then
     case ",${PGREP_CMDLINES:-}," in *"$target"*) exit 0 ;; esac
+    if [ "$ancestors" = 1 ]; then
+        case ",${PGREP_ANCESTOR_CMDLINES:-}," in *"$target"*) exit 0 ;; esac
+    fi
     exit 1
 fi
 if [ "$target" = launchd ]; then
@@ -174,7 +179,8 @@ run_cleanup() {
     rc=0
     out="$(env -i HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" CALLS="$calls" \
         DOCKER_SOCK="${DOCKER_SOCK:-$tmp/no.sock}" PGREP_RUNNING="${PGREP_RUNNING:-}" \
-        PGREP_HIDDEN="${PGREP_HIDDEN:-0}" PGREP_CMDLINES="${PGREP_CMDLINES:-}" FAIL_TOOL="${FAIL_TOOL:-}" \
+        PGREP_HIDDEN="${PGREP_HIDDEN:-0}" PGREP_CMDLINES="${PGREP_CMDLINES:-}" \
+        PGREP_ANCESTOR_CMDLINES="${PGREP_ANCESTOR_CMDLINES:-}" FAIL_TOOL="${FAIL_TOOL:-}" \
         FAKE_OS="${FAKE_OS:-Darwin}" FAKE_UID="${FAKE_UID:-501}" \
         bash "$script" "$@" 2>&1)" || rc=$?
 }
@@ -229,7 +235,7 @@ called "conda clean --tarballs --logfiles --yes"
 called "xcrun simctl delete unavailable"
 if [ "$docker_live" -eq 1 ]; then
     called "docker --context fake image prune --force"
-    called "docker --context fake builder prune --builder fake --force --filter until=720h"
+    called "docker --context fake buildx prune --builder fake --force --filter until=720h"
 fi
 not_called '--all|--prune=all|uv cache clean|clean --force|autoremove|modcache|qlmanage|go clean'
 gone .cache/devkit-verify-tmp-l1
@@ -242,7 +248,7 @@ assert_protected
 
 echo "==> level 2: rebuildable caches go, level-3 targets stay"
 case=level2
-DOCKER_SOCK="$live_sock" PGREP_CMDLINES="node $tmp/home.level2/.npm/_npx/inuse/node_modules/.bin/srv" \
+DOCKER_SOCK="$live_sock" PGREP_ANCESTOR_CMDLINES="node $tmp/home.level2/.npm/_npx/inuse/node_modules/.bin/agent" \
     run_cleanup "$case" --level 2
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 called "brew cleanup --prune=all NO_AUTOREMOVE=1"
@@ -251,7 +257,7 @@ called "npm cache clean --force"
 called "conda clean --index-cache --tarballs --tempfiles --logfiles --yes"
 called "go clean -cache"
 called "qlmanage -r cache"
-[ "$docker_live" -eq 0 ] || called "docker --context fake builder prune --builder fake --all --force"
+[ "$docker_live" -eq 0 ] || called "docker --context fake buildx prune --builder fake --force --all"
 not_called 'image prune --all|autoremove|modcache|mise prune|conda clean --all|--packages'
 for p in Library/Caches/pip Library/Caches/pnpm Library/Caches/node-gyp Library/Caches/puccinialin \
     .npm/_npx/oldidle .cargo/registry/cache .cargo/registry/src .cargo/git/checkouts \
@@ -275,7 +281,7 @@ called "go clean -modcache"
 called "brew autoremove NO_AUTOREMOVE=unset"
 called "mise prune --tools --yes"
 [ "$docker_live" -eq 0 ] || called "docker --context fake image prune --all --force"
-not_called '^docker (image|builder)' # every mutation names the checked context
+not_called '^docker (image|buildx|builder)|builder prune' # pinned context, buildx only
 not_called 'volume|container|system prune'
 gone "Library/Developer/Xcode/iOS DeviceSupport"
 gone Library/Caches/Google/Chrome
@@ -331,6 +337,18 @@ SETUP=link_cargo_outside run_cleanup "$case" --level 2
 [ -f "$tmp/external-cargo/registry/src/keep" ] || fail "[$case] deleted through a symlinked ~/.cargo"
 grep -q 'resolves outside' <<<"$out" || fail "[$case] did not report the refusal"
 gone Library/Caches/pip
+
+case=symlogs
+link_logs_outside() {
+    mkdir -p "$tmp/external-logs"
+    echo precious >"$tmp/external-logs/old.log"
+    old "$tmp/external-logs/old.log"
+    rm -rf "$home/Library/Logs"
+    ln -s "$tmp/external-logs" "$home/Library/Logs"
+}
+SETUP=link_logs_outside run_cleanup "$case" --level 2
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+[ -f "$tmp/external-logs/old.log" ] || fail "[$case] swept logs through a symlinked ~/Library/Logs"
 
 echo "==> no running Docker daemon: no docker command, never started"
 case=nodocker

@@ -187,8 +187,19 @@ run() {
 
 # Remove one cache path. Refuses anything not at least two levels below $HOME,
 # anything with . or .. components, and symlinks (never followed).
+# A symlinked ancestor (e.g. ~/.cargo -> elsewhere) must not carry a removal
+# outside $HOME: true when <dir>'s physical path is strictly inside it.
+physically_in_home() {
+    local phys
+    phys="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || return 1
+    case "$phys/" in
+    "$PHYS_HOME"/?*/) return 0 ;;
+    esac
+    return 1
+}
+
 remove_path() {
-    local path="$1" rel kb parent
+    local path="$1" rel kb
     case "$path" in
     "$HOME"/?*) ;;
     *)
@@ -218,16 +229,10 @@ remove_path() {
         return 0
     fi
     [ -e "$path" ] || return 0
-    # A symlinked ancestor (e.g. ~/.cargo -> elsewhere) must not carry the
-    # removal outside $HOME: the parent's physical path must stay inside it.
-    parent="$(cd -P -- "${path%/*}" 2>/dev/null && pwd -P)" || parent=""
-    case "$parent/" in
-    "$PHYS_HOME"/?*/) ;;
-    *)
+    if ! physically_in_home "${path%/*}"; then
         note "skipped: $(tildify "$path") resolves outside \$HOME (symlinked parent)"
         return 0
-        ;;
-    esac
+    fi
     kb="$(size_kb "$path")"
     if [ "$DRY_RUN" -eq 1 ]; then
         note "would remove $(tildify "$path") ($(human_kb "$kb"))"
@@ -245,6 +250,10 @@ remove_path() {
 remove_old_files() {
     local dir="$1" days="$2" count
     [ -d "$dir" ] || return 0
+    if ! physically_in_home "$dir"; then
+        note "skipped: $(tildify "$dir") resolves outside \$HOME (symlinked parent)"
+        return 0
+    fi
     count="$(find "$dir" -type f -mtime +"$days" 2>/dev/null | wc -l | tr -d ' ')"
     if [ "$DRY_RUN" -eq 1 ]; then
         note "would delete $count file(s) older than $days days in $(tildify "$dir")"
@@ -376,10 +385,22 @@ l1_conda() {
     return 0
 }
 
+# Build cache goes through buildx itself (not the `docker builder` alias,
+# which DOCKER_BUILDKIT=0 turns into the legacy command), with the checked
+# context's own builder named so no other selected builder is touched.
+prune_build_cache() {
+    if ! docker --context "$DOCKER_CTX" buildx version >/dev/null 2>&1; then
+        note "skipped build cache: docker buildx is not available"
+        return 0
+    fi
+    run docker --context "$DOCKER_CTX" buildx prune --builder "$DOCKER_CTX" --force "$@"
+    return 0
+}
+
 l1_docker() {
     docker_ready || return 0
     run docker --context "$DOCKER_CTX" image prune --force
-    run docker --context "$DOCKER_CTX" builder prune --builder "$DOCKER_CTX" --force --filter until=720h
+    prune_build_cache --filter until=720h
     return 0
 }
 
@@ -443,7 +464,8 @@ remove_npx_entries() {
     fi
     for entry in "$dir"/*; do
         [ -d "$entry" ] || continue
-        if pgrep -f "_npx/${entry##*/}" >/dev/null 2>&1; then
+        # -a: the npx tool running this cleanup is one of our ancestors.
+        if pgrep -a -f "_npx/${entry##*/}" >/dev/null 2>&1; then
             note "kept $(tildify "$entry"): a running process uses it"
         elif [ -n "$(find "$entry" -maxdepth 0 -mmin -60 2>/dev/null)" ]; then
             note "kept $(tildify "$entry"): changed in the last hour"
@@ -482,7 +504,7 @@ l2_cargo() {
 
 l2_docker() {
     docker_ready || return 0
-    run docker --context "$DOCKER_CTX" builder prune --builder "$DOCKER_CTX" --all --force
+    prune_build_cache --all
     return 0
 }
 
