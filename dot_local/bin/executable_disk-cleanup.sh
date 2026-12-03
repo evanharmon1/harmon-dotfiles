@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+# disk-cleanup.sh — reclaim disk space from developer and app caches on this Mac.
+#
+# Managed by chezmoi from harmon-dotfiles (dot_local/bin/executable_disk-cleanup.sh)
+# and deployed to ~/.local/bin/disk-cleanup.sh. From the repo, run it through
+# `task clean:disk` (level 1), `task clean:disk:2`, `task clean:disk:3` or
+# `task clean:disk:report`; pass extra flags after `--` (e.g. `-- --dry-run`).
+#
+# Levels are cumulative (level 2 also runs level 1's steps):
+#   1  Garbage only — the default, safe to run without thinking. Removes data
+#      nothing references any more, mostly through each tool's own GC command:
+#      old Homebrew versions, unreferenced uv/pnpm store entries, dangling
+#      Docker images, build cache unused for 30 days, simulators for runtimes that are gone,
+#      stale agent verify scratch dirs. Nothing you use gets slower.
+#   2  Rebuildable caches. Wipes download and build caches outright; the next
+#      install or build re-downloads or rebuilds what it needs (slower once,
+#      needs network). Includes macOS caches: Xcode DerivedData, simulator
+#      caches, Quick Look thumbnails, iOS firmware downloads, app updater
+#      payloads, and log files older than 30 days.
+#   3  Larger re-downloads and small installed-state changes: unused Docker
+#      images, the Go module cache, unused Homebrew dependencies and mise tool
+#      versions, Xcode device support files, browser and Steam caches.
+#
+# Never touched at any level: Docker containers and volumes, git checkouts,
+# AI session history (~/.codex, ~/.claude), model stores (Ollama, LM Studio,
+# Hugging Face), installed Python/Node toolchains and conda envs, iOS device
+# backups, Time Machine snapshots, ~/Downloads, the Trash, and system-managed
+# caches. `--report` sizes many of these so you can decide for yourself.
+#
+# Every step is skipped, never forced, when its tool is missing, its Docker
+# daemon is not already running (no VM is ever started), or the app that owns
+# the cache is running. When the process list is not visible (e.g. inside a
+# sandbox) every app counts as running, so app-guarded steps are skipped.
+# Each removal is confined to paths at least two levels below $HOME.
+# "~" in quoted strings below is display text, never a path to expand.
+# shellcheck disable=SC2088
+set -euo pipefail
+
+PROG="${0##*/}"
+LEVEL=1
+DRY_RUN=0
+REPORT=0
+LOG_AGE_DAYS=30
+SCRATCH_AGE_DAYS=7
+
+usage() {
+    cat <<EOF
+Usage: $PROG [--level 1|2|3] [--dry-run] | --report
+
+Reclaim disk space from developer and app caches (macOS).
+
+  -1, -2, -3, --level N  how far to go (default 1; levels are cumulative)
+                         1 garbage only   2 + rebuildable caches
+                         3 + larger re-downloads, unused images/deps/tools
+  -n, --dry-run          show what each step would do; change nothing
+  -r, --report           size common space hogs and exit; change nothing
+  -h, --help             show this help
+
+Never touches Docker containers/volumes, AI session history, model stores,
+installed toolchains, device backups, Time Machine snapshots, ~/Downloads or
+the Trash.
+EOF
+}
+
+die() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+    exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -1 | -2 | -3) LEVEL="${1#-}" ;;
+    -l | --level)
+        [ "$#" -ge 2 ] || die "$1 needs a value (1, 2 or 3)"
+        LEVEL="$2"
+        shift
+        ;;
+    --level=*) LEVEL="${1#*=}" ;;
+    -n | --dry-run) DRY_RUN=1 ;;
+    -r | --report) REPORT=1 ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        die "unknown argument: $1"
+        ;;
+    esac
+    shift
+done
+
+case "$LEVEL" in
+1 | 2 | 3) ;;
+*) die "level must be 1, 2 or 3 (got: $LEVEL)" ;;
+esac
+[ "$(uname -s)" = "Darwin" ] || die "this script is for macOS only"
+[ "$(id -u)" -ne 0 ] || die "run as your own user, not root — it only cleans your own caches"
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ] || [ ! -d "$HOME" ]; then
+    die "HOME is unset or unusable"
+fi
+
+# Run every tool from $HOME so none of them picks up a project's local config
+# (a pnpm/yarn/npm/uv workspace) from the caller's working directory.
+cd "$HOME"
+
+# brew cleanup must not uninstall anything below level 3 (newer Homebrew runs
+# autoremove as part of cleanup), and must not update itself first.
+export HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1
+
+BREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
+CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+CACHES="$HOME/Library/Caches"
+XCODE="$HOME/Library/Developer/Xcode"
+SIMULATOR="$HOME/Library/Developer/CoreSimulator"
+
+# ── helpers ─────────────────────────────────────────────────────────
+
+note() { printf '    %s\n' "$*"; }
+
+tildify() {
+    case "$1" in
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+    esac
+}
+
+human_kb() {
+    awk -v k="${1:-0}" 'BEGIN {
+        split("KiB MiB GiB TiB", u, " "); i = 1
+        while (k >= 1024 && i < 4) { k /= 1024; i++ }
+        printf "%.1f %s", k, u[i]
+    }'
+}
+
+free_kb() { df -Pk "$HOME" | awk 'NR == 2 { print $4 }'; }
+
+# Total KiB used by the given paths (absent ones count as zero).
+size_kb() {
+    local total=0 path kb
+    for path in "$@"; do
+        [ -e "$path" ] || continue
+        kb="$(du -sk "$path" 2>/dev/null | awk '{ print $1 }' || true)"
+        total=$((total + ${kb:-0}))
+    done
+    printf '%s\n' "$total"
+}
+
+have() {
+    if command -v "$1" >/dev/null 2>&1; then
+        return 0
+    fi
+    note "skipped: $1 is not installed"
+    return 1
+}
+
+with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Set by run/remove_path when something goes wrong; read by step.
+STEP_FAILED=0
+
+# Run a command (stdin closed so nothing can sit on a prompt), indenting its
+# output. A failure marks the step failed but never aborts the script.
+run() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "would run: $*"
+        return 0
+    fi
+    note "\$ $*"
+    local rc=0
+    "$@" </dev/null 2>&1 | sed 's/^/      /' || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        note "command failed (exit $rc): $*"
+        STEP_FAILED=1
+    fi
+    return 0
+}
+
+# Remove one cache path. Refuses anything not at least two levels below $HOME,
+# anything with . or .. components, and symlinks (never followed).
+remove_path() {
+    local path="$1" rel kb
+    case "$path" in
+    "$HOME"/?*) ;;
+    *)
+        note "refused: $path is not inside \$HOME"
+        STEP_FAILED=1
+        return 0
+        ;;
+    esac
+    rel="${path#"$HOME"/}"
+    case "/$rel/" in
+    */../* | */./* | *//*)
+        note "refused: $path is not a normalized path"
+        STEP_FAILED=1
+        return 0
+        ;;
+    esac
+    case "$rel" in
+    */?*) ;;
+    *)
+        note "refused: $path is too close to \$HOME"
+        STEP_FAILED=1
+        return 0
+        ;;
+    esac
+    if [ -L "$path" ]; then
+        note "skipped: $(tildify "$path") is a symlink"
+        return 0
+    fi
+    [ -e "$path" ] || return 0
+    kb="$(size_kb "$path")"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "would remove $(tildify "$path") ($(human_kb "$kb"))"
+        return 0
+    fi
+    note "removing $(tildify "$path") ($(human_kb "$kb"))"
+    if ! rm -rf -- "$path"; then
+        note "could not fully remove $(tildify "$path")"
+        STEP_FAILED=1
+    fi
+    return 0
+}
+
+# Delete regular files older than <days> under <dir> (symlinks never followed).
+remove_old_files() {
+    local dir="$1" days="$2" count
+    [ -d "$dir" ] || return 0
+    count="$(find "$dir" -type f -mtime +"$days" 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "would delete $count file(s) older than $days days in $(tildify "$dir")"
+        return 0
+    fi
+    note "deleting $count file(s) older than $days days in $(tildify "$dir")"
+    if ! find "$dir" -type f -mtime +"$days" -delete 2>/dev/null; then
+        note "some files in $(tildify "$dir") could not be deleted"
+    fi
+    return 0
+}
+
+# True when any named process is running — or when we cannot tell: launchd
+# (pid 1) is always running, so not seeing it means the process list is hidden.
+app_running() {
+    local name
+    command -v pgrep >/dev/null 2>&1 || return 0
+    pgrep -x launchd >/dev/null 2>&1 || return 0
+    for name in "$@"; do
+        if pgrep -x "$name" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# guard_app <label> <process>... — succeeds when it is safe to clear the app's
+# cache, otherwise says why the step is skipped.
+guard_app() {
+    local label="$1"
+    shift
+    if app_running "$@"; then
+        note "skipped: $label is running (or the process list is not visible) — quit it and re-run"
+        return 1
+    fi
+    return 0
+}
+
+# A Docker daemon is "ready" only if the current context's socket already
+# exists and answers: OrbStack, Colima and Docker Desktop are never started.
+DOCKER_STATE=""
+docker_ready() {
+    local host sock
+    if [ -z "$DOCKER_STATE" ]; then
+        DOCKER_STATE="down"
+        if command -v docker >/dev/null 2>&1; then
+            host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+            case "$host" in
+            unix://*)
+                sock="${host#unix://}"
+                if [ -S "$sock" ] && with_timeout 20 docker info >/dev/null 2>&1; then
+                    DOCKER_STATE="up"
+                fi
+                ;;
+            esac
+        fi
+    fi
+    [ "$DOCKER_STATE" = "up" ] && return 0
+    if command -v docker >/dev/null 2>&1; then
+        note "skipped: no running Docker daemon for context '$(docker context show 2>/dev/null || echo unknown)'"
+    else
+        note "skipped: docker is not installed"
+    fi
+    return 1
+}
+
+FAILED_COUNT=0
+FAILED_NAMES=""
+
+# step <level> <title> <function> — run the function if the level is selected.
+step() {
+    local lvl="$1" title="$2" fn="$3" before after delta
+    [ "$lvl" -le "$LEVEL" ] || return 0
+    printf '\n==> [L%s] %s\n' "$lvl" "$title"
+    STEP_FAILED=0
+    before="$(free_kb)"
+    "$fn" || true
+    if [ "$STEP_FAILED" -ne 0 ]; then
+        FAILED_COUNT=$((FAILED_COUNT + 1))
+        FAILED_NAMES="${FAILED_NAMES}    - ${title}"$'\n'
+    elif [ "$DRY_RUN" -eq 0 ]; then
+        after="$(free_kb)"
+        delta=$((after - before))
+        if [ "$delta" -gt 1024 ]; then
+            note "freed ~$(human_kb "$delta")"
+        fi
+    fi
+    return 0
+}
+
+# ── level 1: garbage only ───────────────────────────────────────────
+
+l1_brew() {
+    have brew && run brew cleanup
+    return 0
+}
+l1_uv() {
+    have uv && run uv cache prune
+    return 0
+}
+l1_pnpm() {
+    have pnpm && run pnpm store prune
+    return 0
+}
+l1_npm() {
+    have npm && run npm cache verify
+    return 0
+}
+l1_mise() {
+    have mise && run mise cache prune
+    return 0
+}
+l1_conda() {
+    have conda && run conda clean --tarballs --logfiles --yes
+    return 0
+}
+
+l1_docker() {
+    docker_ready || return 0
+    run docker image prune --force
+    run docker builder prune --force --filter until=720h
+    return 0
+}
+
+l1_simulators() {
+    have xcrun || return 0
+    if ! xcrun --find simctl >/dev/null 2>&1; then
+        note "skipped: simctl is not available (Xcode is not installed)"
+        return 0
+    fi
+    run xcrun simctl delete unavailable
+    return 0
+}
+
+# Ad-hoc TMPDIRs that agent `task verify` runs leave in ~/.cache.
+l1_verify_scratch() {
+    local dir found=0
+    [ -d "$HOME/.cache" ] || return 0
+    while IFS= read -r dir; do
+        found=1
+        remove_path "$dir"
+    done < <(find "$HOME/.cache" -mindepth 1 -maxdepth 1 -type d -name '*-verify-tmp*' \
+        -mtime +"$SCRATCH_AGE_DAYS" 2>/dev/null)
+    [ "$found" -eq 1 ] || note "nothing older than $SCRATCH_AGE_DAYS days"
+    return 0
+}
+
+# ── level 2: rebuildable caches ─────────────────────────────────────
+
+l2_brew() {
+    have brew && run brew cleanup --prune=all
+    return 0
+}
+l2_uv() {
+    have uv && run uv cache clean
+    return 0
+}
+l2_mise() {
+    have mise && run mise cache clear
+    return 0
+}
+l2_conda() {
+    have conda && run conda clean --all --yes
+    return 0
+}
+l2_go() {
+    have go && run go clean -cache
+    return 0
+}
+
+l2_node() {
+    if have npm; then
+        run npm cache clean --force
+    fi
+    remove_path "$HOME/.npm/_npx"
+    remove_path "$CACHES/pnpm"
+    remove_path "$CACHES/node-gyp"
+    remove_path "$CACHES/typescript"
+    return 0
+}
+
+l2_python() {
+    remove_path "$CACHES/pip"
+    remove_path "$CACHES/virtualenv"
+    remove_path "$CACHES/puccinialin"
+    return 0
+}
+
+l2_cargo() {
+    guard_app "cargo" cargo || return 0
+    remove_path "$CARGO_DIR/registry/cache"
+    remove_path "$CARGO_DIR/registry/src"
+    remove_path "$CARGO_DIR/git/checkouts"
+    return 0
+}
+
+l2_docker() {
+    docker_ready || return 0
+    run docker builder prune --all --force
+    return 0
+}
+
+l2_xcode() {
+    guard_app "Xcode" Xcode || return 0
+    remove_path "$XCODE/DerivedData"
+    remove_path "$CACHES/com.apple.dt.Xcode"
+    return 0
+}
+
+l2_simulator_caches() {
+    guard_app "Simulator" Simulator || return 0
+    remove_path "$SIMULATOR/Caches"
+    return 0
+}
+
+l2_ios_firmware() {
+    remove_path "$HOME/Library/iTunes/iPhone Software Updates"
+    remove_path "$HOME/Library/iTunes/iPad Software Updates"
+    return 0
+}
+
+l2_updaters() {
+    guard_app "an app updater (ShipIt)" ShipIt || return 0
+    remove_path "$CACHES/com.microsoft.VSCode.ShipIt"
+    remove_path "$CACHES/com.microsoft.VSCodeInsiders.ShipIt"
+    remove_path "$CACHES/notion.id.ShipIt"
+    remove_path "$CACHES/notion-updater"
+    return 0
+}
+
+l2_quicklook() {
+    have qlmanage && run qlmanage -r cache
+    return 0
+}
+
+l2_logs() {
+    remove_old_files "$HOME/Library/Logs" "$LOG_AGE_DAYS"
+    return 0
+}
+
+# ── level 3: larger re-downloads, small installed-state changes ─────
+
+l3_docker() {
+    docker_ready || return 0
+    run docker image prune --all --force
+    return 0
+}
+
+l3_go() {
+    have go && run go clean -modcache
+    return 0
+}
+l3_brew() {
+    have brew && run env -u HOMEBREW_NO_AUTOREMOVE brew autoremove
+    return 0
+}
+l3_mise() {
+    have mise && run mise prune --tools --yes
+    return 0
+}
+
+l3_device_support() {
+    local dir found=0
+    guard_app "Xcode" Xcode || return 0
+    for dir in "$XCODE"/*DeviceSupport; do
+        [ -d "$dir" ] || continue
+        found=1
+        remove_path "$dir"
+    done
+    [ "$found" -eq 1 ] || note "nothing to remove"
+    return 0
+}
+
+l3_browsers() {
+    if guard_app "Arc" Arc; then
+        remove_path "$CACHES/company.thebrowser.Browser"
+        remove_path "$CACHES/Arc"
+    fi
+    if guard_app "Dia" Dia; then
+        remove_path "$CACHES/company.thebrowser.dia"
+        remove_path "$CACHES/Dia"
+    fi
+    if guard_app "Google Chrome" "Google Chrome"; then
+        remove_path "$CACHES/Google/Chrome"
+    fi
+    if guard_app "Firefox" firefox; then
+        remove_path "$CACHES/Firefox"
+        remove_path "$CACHES/Mozilla"
+    fi
+    return 0
+}
+
+l3_steam() {
+    guard_app "Steam" steam_osx || return 0
+    remove_path "$CACHES/Steam"
+    remove_path "$HOME/Library/Application Support/Steam/appcache/httpcache"
+    remove_path "$HOME/Library/Application Support/Steam/depotcache"
+    return 0
+}
+
+# ── report ──────────────────────────────────────────────────────────
+
+# row <action> <label> <path>... — one line per location that exists.
+row() {
+    local action="$1" label="$2" path any=0
+    shift 2
+    for path in "$@"; do
+        if [ -e "$path" ]; then
+            any=1
+        fi
+    done
+    [ "$any" -eq 1 ] || return 0
+    printf '  %11s  %-36s %s\n' "$(human_kb "$(size_kb "$@")")" "$label" "$action"
+    return 0
+}
+
+section() { printf '\n%s\n' "$1"; }
+
+# Largest children of a directory (for spotting culprits not listed above).
+top_children() {
+    local dir="$1" n="$2"
+    [ -d "$dir" ] || return 0
+    (du -sk "$dir"/* "$dir"/.[!.]* 2>/dev/null || true) | sort -rn | head -n "$n" |
+        while IFS=$'\t' read -r kb path; do
+            printf '  %11s  %s\n' "$(human_kb "$kb")" "$(tildify "$path")"
+        done || true
+    return 0
+}
+
+report() {
+    local snaps
+    printf 'Disk report for %s — %s free\n' "$(tildify "$HOME")" "$(human_kb "$(free_kb)")"
+    printf '(levels: which cleanup level clears it; "report" = never touched by this script)\n'
+
+    section "Package managers"
+    row "L1 old · L2 all" "Homebrew downloads" "$CACHES/Homebrew"
+    row "report (installed apps)" "Homebrew Caskroom" "$BREW_PREFIX/Caskroom"
+    row "L1 prune · L2 all" "uv cache" "$HOME/.cache/uv"
+    row "report" "uv-managed Pythons" "$HOME/.local/share/uv/python"
+    row "L1 prune" "pnpm store" "$HOME/Library/pnpm/store"
+    row "L2" "pnpm metadata cache" "$CACHES/pnpm"
+    row "L1 verify · L2 all" "npm cache" "$HOME/.npm"
+    row "L2" "pip + virtualenv caches" "$CACHES/pip" "$CACHES/virtualenv"
+    row "L1 tarballs · L2 all" "conda package cache" "$BREW_PREFIX/anaconda3/pkgs" \
+        "$BREW_PREFIX/Caskroom/miniconda/base/pkgs" "$HOME/miniconda3/pkgs" \
+        "$HOME/anaconda3/pkgs" "$HOME/.conda/pkgs"
+    row "L2" "Go build cache" "$CACHES/go-build"
+    row "L3" "Go module cache" "$HOME/go/pkg/mod"
+    row "L2" "Cargo registry + git checkouts" "$CARGO_DIR/registry" "$CARGO_DIR/git"
+    row "L3 (unused versions)" "mise tool installs" "$HOME/.local/share/mise/installs"
+    row "L2" "node-gyp + TypeScript caches" "$CACHES/node-gyp" "$CACHES/typescript"
+
+    section "Containers (disk images: shrink via docker prune, never deleted)"
+    row "L1-L3 via docker prune" "OrbStack data" "$HOME/Library/Group Containers/HUAQ24HBR6.dev.orbstack" "$HOME/.orbstack"
+    row "L1-L3 via docker prune" "Docker Desktop data" "$HOME/Library/Containers/com.docker.docker" \
+        "$HOME/Library/Group Containers/group.com.docker"
+    row "report" "Colima / Lima VMs" "$HOME/.colima" "$HOME/.lima"
+    row "report" "Podman machines + storage" "$HOME/.local/share/containers"
+    if command -v docker >/dev/null 2>&1 && DOCKER_STATE="" && docker_ready >/dev/null; then
+        printf '  docker system df (context %s):\n' "$(docker context show 2>/dev/null || echo unknown)"
+        (with_timeout 30 docker system df 2>/dev/null || true) | sed 's/^/    /'
+    else
+        printf '  (no running Docker daemon — image/volume breakdown unavailable)\n'
+    fi
+
+    section "Xcode and Apple devices"
+    row "L2" "Xcode DerivedData" "$XCODE/DerivedData"
+    row "report" "Xcode Archives" "$XCODE/Archives"
+    row "L3" "Xcode device support" "$XCODE/iOS DeviceSupport" "$XCODE/watchOS DeviceSupport" \
+        "$XCODE/tvOS DeviceSupport" "$XCODE/visionOS DeviceSupport"
+    row "L1 unavailable only" "Simulator devices" "$SIMULATOR/Devices"
+    row "L2" "Simulator caches" "$SIMULATOR/Caches"
+    row "L2" "iOS/iPadOS firmware downloads" "$HOME/Library/iTunes/iPhone Software Updates" \
+        "$HOME/Library/iTunes/iPad Software Updates"
+    row "report" "iOS device backups" "$HOME/Library/Application Support/MobileSync/Backup"
+
+    section "Apps"
+    row "L3 (when quit)" "Arc / Dia caches" "$CACHES/company.thebrowser.Browser" "$CACHES/Arc" \
+        "$CACHES/company.thebrowser.dia" "$CACHES/Dia"
+    row "L3 (when quit)" "Chrome cache" "$CACHES/Google/Chrome"
+    row "L3 (when quit)" "Firefox cache" "$CACHES/Firefox" "$CACHES/Mozilla"
+    row "L2" "App updater payloads" "$CACHES/com.microsoft.VSCode.ShipIt" \
+        "$CACHES/com.microsoft.VSCodeInsiders.ShipIt" "$CACHES/notion.id.ShipIt" "$CACHES/notion-updater"
+    row "L3 (when quit)" "Steam caches" "$CACHES/Steam" \
+        "$HOME/Library/Application Support/Steam/appcache/httpcache" \
+        "$HOME/Library/Application Support/Steam/depotcache"
+    row "report" "Steam games" "$HOME/Library/Application Support/Steam/steamapps"
+
+    section "AI tools and models (report only)"
+    row "report" "Ollama models" "$HOME/.ollama/models"
+    row "report" "LM Studio" "$HOME/.lmstudio" "$HOME/.cache/lm-studio"
+    row "report" "Hugging Face cache" "$HOME/.cache/huggingface"
+    row "report" "Codex sessions" "$HOME/.codex/sessions"
+    row "report" "Claude Code projects" "$HOME/.claude/projects"
+    row "report" "Codex runtimes" "$HOME/.cache/codex-runtimes"
+
+    section "General"
+    row "L2 (>${LOG_AGE_DAYS}d)" "~/Library/Logs" "$HOME/Library/Logs"
+    row "mixed (see above)" "~/Library/Caches (all)" "$CACHES"
+    row "mixed (see above)" "~/.cache (all)" "$HOME/.cache"
+    row "report" "~/Downloads" "$HOME/Downloads"
+    row "report" "Trash" "$HOME/.Trash"
+    if command -v tmutil >/dev/null 2>&1; then
+        snaps="$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com\.apple\.TimeMachine' || true)"
+        printf '  %11s  %-36s %s\n' "${snaps:-0} snap(s)" "Time Machine local snapshots" \
+            "report (macOS purges them when space runs low)"
+    fi
+
+    section "Largest in ~/Library/Caches"
+    top_children "$CACHES" 10
+    section "Largest in ~/.cache"
+    top_children "$HOME/.cache" 6
+    return 0
+}
+
+# ── main ────────────────────────────────────────────────────────────
+
+if [ "$REPORT" -eq 1 ]; then
+    report
+    exit 0
+fi
+
+START_KB="$(free_kb)"
+mode="cleaning"
+[ "$DRY_RUN" -eq 0 ] || mode="dry run"
+printf 'disk-cleanup: level %s, %s — %s free\n' "$LEVEL" "$mode" "$(human_kb "$START_KB")"
+
+step 1 "Homebrew: old versions and downloads older than 120 days" l1_brew
+step 1 "uv: prune unused cache entries" l1_uv
+step 1 "pnpm: prune unreferenced store packages" l1_pnpm
+step 1 "npm: verify cache (garbage-collects it)" l1_npm
+step 1 "mise: prune stale cache files" l1_mise
+step 1 "conda: remove extracted package tarballs and logs" l1_conda
+step 1 "Docker: dangling images and build cache unused for 30 days" l1_docker
+step 1 "Xcode: delete simulators whose runtime is gone" l1_simulators
+step 1 "Stale agent verify scratch dirs in ~/.cache (>${SCRATCH_AGE_DAYS}d)" l1_verify_scratch
+
+step 2 "Homebrew: entire download cache" l2_brew
+step 2 "uv: entire cache" l2_uv
+step 2 "Node: npm/npx, pnpm metadata, node-gyp and TypeScript caches" l2_node
+step 2 "Python: pip, virtualenv and puccinialin caches" l2_python
+step 2 "mise: entire cache" l2_mise
+step 2 "conda: all unused packages and index cache" l2_conda
+step 2 "Go: build cache" l2_go
+step 2 "Cargo: crate archives, extracted sources, git checkouts" l2_cargo
+step 2 "Docker: all build cache" l2_docker
+step 2 "Xcode: DerivedData and Xcode cache" l2_xcode
+step 2 "Simulator caches" l2_simulator_caches
+step 2 "iOS/iPadOS firmware downloads" l2_ios_firmware
+step 2 "App updater payloads (VS Code, Notion)" l2_updaters
+step 2 "Quick Look thumbnail cache" l2_quicklook
+step 2 "Log files older than ${LOG_AGE_DAYS} days in ~/Library/Logs" l2_logs
+
+step 3 "Docker: all images not used by a container" l3_docker
+step 3 "Go: module cache" l3_go
+step 3 "Homebrew: uninstall dependencies nothing needs" l3_brew
+step 3 "mise: uninstall tool versions no config uses" l3_mise
+step 3 "Xcode: device support files (rebuilt when a device connects)" l3_device_support
+step 3 "Browser caches (Arc, Dia, Chrome, Firefox)" l3_browsers
+step 3 "Steam caches (not games)" l3_steam
+
+END_KB="$(free_kb)"
+printf '\n'
+if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'Dry run complete — nothing was changed. %s free.\n' "$(human_kb "$END_KB")"
+else
+    delta=$((END_KB - START_KB))
+    [ "$delta" -ge 0 ] || delta=0
+    printf 'Done: freed ~%s — %s free now.\n' "$(human_kb "$delta")" "$(human_kb "$END_KB")"
+fi
+if [ "$LEVEL" -lt 3 ]; then
+    printf 'More is available at level %s (preview: --level %s --dry-run; sizes: --report).\n' \
+        "$((LEVEL + 1))" "$((LEVEL + 1))"
+fi
+if [ "$FAILED_COUNT" -gt 0 ]; then
+    printf '%s step(s) reported problems:\n%s' "$FAILED_COUNT" "$FAILED_NAMES"
+    exit 1
+fi

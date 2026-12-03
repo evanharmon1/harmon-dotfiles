@@ -26,5 +26,8 @@ Calm, repeatable how-tos read *in advance* (the crisis counterpart is
   fanning out many worker sessions from one orchestrator (subagents vs pane
   workers, lifecycle, cleanup); and running several harnesses — Claude Code,
   Codex, Antigravity, OpenCode — side by side on their own subscriptions.
+- [disk-cleanup.md](disk-cleanup.md) — reclaiming Mac disk space with
+  `task clean:disk` (levels 1–3) and `task clean:disk:report`: what each level
+  clears, what is never touched, and how the steps guard themselves.
 
 TODO: add more guides, e.g. "local development setup", "add a feature", "how X works".

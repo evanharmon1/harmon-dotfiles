@@ -125,6 +125,7 @@ tasks:
       - task: test:sync-devkit-release
       - task: test:worktree
       - task: test:session-cleanup
+      - task: test:disk-cleanup
       - task: test:hooks
       - task: test:verify-ci-parity
 
@@ -341,6 +342,11 @@ tasks:
     desc: Behavioral test for worktree:new / worktree:rm (create → verify hooks → remove, in a throwaway fixture repo)
     cmds:
       - ./scripts/test-worktree.sh
+
+  test:disk-cleanup:
+    desc: Behavioral test for the Mac disk cleanup script (levels, dry run, report, app/Docker guards, protected paths — fake HOME, stubbed tools)
+    cmds:
+      - ./scripts/test-disk-cleanup.sh
 
   test:session-cleanup:
     desc: Behavioral test for audit:session-artifacts / clean:branches / clean:worktree-records (evidence-gated deletion + negative controls, in a throwaway fixture repo)
@@ -821,6 +827,31 @@ tasks:
     desc: Remove build artifacts and caches
     cmds:
       - rm -rf .task
+
+  # ── Mac disk cleanup ───────────────────────────────────────────
+  # The script is a chezmoi-managed dotfile (deployed to
+  # ~/.local/bin/disk-cleanup.sh); these tasks run the repo's copy. Levels are
+  # cumulative; pass flags after `--` (e.g. `task clean:disk:3 -- --dry-run`).
+  # See docs/guides/disk-cleanup.md.
+  clean:disk:
+    desc: "Mac disk cleanup, level 1: garbage only — old brew versions, uv/pnpm/npm GC, dangling Docker data (safe any time; '-- --dry-run' to preview)"
+    cmds:
+      - ./dot_local/bin/executable_disk-cleanup.sh --level 1 {{.CLI_ARGS}}
+
+  clean:disk:2:
+    desc: "Mac disk cleanup, level 2: + rebuildable caches (brew/uv/npm/pip/conda/Go/Cargo, Docker build cache, DerivedData, logs >30d)"
+    cmds:
+      - ./dot_local/bin/executable_disk-cleanup.sh --level 2 {{.CLI_ARGS}}
+
+  clean:disk:3:
+    desc: "Mac disk cleanup, level 3: + unused Docker images, Go modules, brew autoremove, mise prune, device support, browser/Steam caches"
+    cmds:
+      - ./dot_local/bin/executable_disk-cleanup.sh --level 3 {{.CLI_ARGS}}
+
+  clean:disk:report:
+    desc: "Size common Mac space hogs (caches, Docker VMs, Xcode, Steam, models, Time Machine snapshots) and which cleanup level clears each — changes nothing"
+    cmds:
+      - ./dot_local/bin/executable_disk-cleanup.sh --report
 
   # ── Session cleanup ────────────────────────────────────────────
   # audit:* reports, clean:* acts — and deletion only ever runs on positive
