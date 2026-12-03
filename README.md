@@ -88,6 +88,33 @@ post-generation [docs/CHECKLIST.md](docs/CHECKLIST.md).
 | `task status:creds` | Credential logins (gh, Codex, Claude Code) + the gh token's scopes — local probes plus one bounded 3s scope check (`STATUS_NO_NETWORK=1` skips it); also run at session start |
 | `task status:setup` | Setup audit: local credentials, GitHub config, toolchain, devcontainer, dev env |
 
+## Mac disk cleanup
+
+`disk-cleanup.sh` is deployed to `~/.local/bin` on macOS, so it runs from any
+directory. In this repo, use `task clean:disk*`. Each level includes the ones
+before it:
+
+| Level | Task | What it clears | Asks? |
+| --- | --- | --- | --- |
+| report | `task clean:disk:report` | Nothing. It sizes the usual space hogs. | no |
+| 1 | `task clean:disk` | Garbage: each tool's own garbage collection | no, safe unattended |
+| 2 | `task clean:disk:2` | Caches that rebuild themselves | no |
+| 3 | `task clean:disk:3` | Larger re-downloads, unused images and tools | no |
+| 4 | `task clean:disk:4` | Stopped Docker containers, Time Machine local snapshots, old simulator runtimes, Overcast partial downloads | yes, per step (`-- --yes` skips) |
+
+It never touches:
+
+- Docker volumes or running containers
+- macOS update snapshots
+- model stores
+- agent session history
+- conda envs or uv Pythons
+- device backups
+- downloaded episodes
+- `~/Downloads` or the Trash
+
+It never uses `sudo`. See [docs/guides/disk-cleanup.md](docs/guides/disk-cleanup.md).
+
 ## Testing
 
 See [docs/architecture/tests.md](docs/architecture/tests.md). Tests live in `tests/`; CI runs the

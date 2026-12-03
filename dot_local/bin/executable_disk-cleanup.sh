@@ -3,10 +3,12 @@
 #
 # Managed by chezmoi from harmon-dotfiles (dot_local/bin/executable_disk-cleanup.sh)
 # and deployed to ~/.local/bin/disk-cleanup.sh. From the repo, run it through
-# `task clean:disk` (level 1), `task clean:disk:2`, `task clean:disk:3` or
-# `task clean:disk:report`; pass extra flags after `--` (e.g. `-- --dry-run`).
+# `task clean:disk` (level 1), `task clean:disk:2`, `task clean:disk:3`,
+# `task clean:disk:4` or `task clean:disk:report`; pass extra flags after `--`
+# (e.g. `-- --dry-run`).
 #
-# Levels are cumulative (level 2 also runs level 1's steps):
+# Levels are cumulative (level 2 also runs level 1's steps). Levels 1-3 never
+# ask anything; only level 4 prompts:
 #   1  Garbage only — the default, safe to run without thinking. Removes data
 #      nothing references any more, mostly through each tool's own GC command:
 #      old Homebrew versions, unreferenced uv/pnpm store entries, dangling
@@ -16,15 +18,23 @@
 #      install or build re-downloads or rebuilds what it needs (slower once,
 #      needs network). Includes macOS caches: Xcode DerivedData, simulator
 #      caches, Quick Look thumbnails, iOS firmware downloads, app updater
-#      payloads, and log files older than 30 days.
+#      payloads, the Gradle cache, and log files older than 30 days.
 #   3  Larger re-downloads and small installed-state changes: unused Docker
 #      images, the Go module cache, unused Homebrew dependencies and mise tool
 #      versions, Xcode device support files, browser and Steam caches.
+#   4  Interactive: each step lists what it found, prints a one-line caveat
+#      (what is lost, what it costs to get back) and asks before acting —
+#      stopped Docker containers (listed by name; never volumes), Time Machine
+#      local snapshots (only com.apple.TimeMachine.* ones, deleted by date),
+#      simulator runtimes unused for 90 days, and Overcast's abandoned partial
+#      downloads. `--yes` answers yes to every prompt. Without a terminal on
+#      stdin, level 4 refuses to start unless --yes or --dry-run is given.
 #
-# Never touched at any level: Docker containers and volumes, git checkouts,
-# AI session history (~/.codex, ~/.claude), model stores (Ollama, LM Studio,
-# Hugging Face), installed Python/Node toolchains and conda envs, iOS device
-# backups, Time Machine snapshots, ~/Downloads, the Trash, and system-managed
+# Never touched at any level: Docker volumes and running containers, git
+# checkouts, AI session history (~/.codex, ~/.claude), model stores (Ollama,
+# LM Studio, Hugging Face), installed Python/Node toolchains and conda envs,
+# iOS device backups, macOS update snapshots (com.apple.os.update-*),
+# downloaded podcast episodes, ~/Downloads, the Trash, and system-managed
 # caches. `--report` sizes many of these so you can decide for yourself.
 #
 # Every step is skipped, never forced, when its tool is missing, its Docker
@@ -40,25 +50,33 @@ PROG="${0##*/}"
 LEVEL=1
 DRY_RUN=0
 REPORT=0
+ASSUME_YES=0
 LOG_AGE_DAYS=30
 SCRATCH_AGE_DAYS=7
+RUNTIME_UNUSED_DAYS=90
+PARTIAL_AGE_DAYS=7
 
 usage() {
     cat <<EOF
-Usage: $PROG [--level 1|2|3] [--dry-run] | --report
+Usage: $PROG [--level 1|2|3|4] [--dry-run] [--yes] | --report
 
 Reclaim disk space from developer and app caches (macOS).
 
-  -1, -2, -3, --level N  how far to go (default 1; levels are cumulative)
+  -1 ... -4, --level N   how far to go (default 1; levels are cumulative)
                          1 garbage only   2 + rebuildable caches
                          3 + larger re-downloads, unused images/deps/tools
+                         4 + asks, step by step: stopped Docker containers,
+                             Time Machine local snapshots, old simulator
+                             runtimes, Overcast partial downloads
+  -y, --yes              answer yes to every level-4 prompt
   -n, --dry-run          show what each step would do; change nothing
   -r, --report           size common space hogs and exit; change nothing
   -h, --help             show this help
 
-Never touches Docker containers/volumes, AI session history, model stores,
-installed toolchains, device backups, Time Machine snapshots, ~/Downloads or
-the Trash.
+Levels 1-3 never prompt. Level 4 needs a terminal (or --yes / --dry-run).
+Never touches Docker volumes or running containers, AI session history, model
+stores, installed toolchains, device backups, macOS update snapshots,
+downloaded podcast episodes, ~/Downloads or the Trash.
 EOF
 }
 
@@ -69,14 +87,15 @@ die() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    -1 | -2 | -3) LEVEL="${1#-}" ;;
+    -1 | -2 | -3 | -4) LEVEL="${1#-}" ;;
     -l | --level)
-        [ "$#" -ge 2 ] || die "$1 needs a value (1, 2 or 3)"
+        [ "$#" -ge 2 ] || die "$1 needs a value (1, 2, 3 or 4)"
         LEVEL="$2"
         shift
         ;;
     --level=*) LEVEL="${1#*=}" ;;
     -n | --dry-run) DRY_RUN=1 ;;
+    -y | --yes) ASSUME_YES=1 ;;
     -r | --report) REPORT=1 ;;
     -h | --help)
         usage
@@ -91,13 +110,19 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$LEVEL" in
-1 | 2 | 3) ;;
-*) die "level must be 1, 2 or 3 (got: $LEVEL)" ;;
+1 | 2 | 3 | 4) ;;
+*) die "level must be 1, 2, 3 or 4 (got: $LEVEL)" ;;
 esac
 [ "$(uname -s)" = "Darwin" ] || die "this script is for macOS only"
 [ "$(id -u)" -ne 0 ] || die "run as your own user, not root — it only cleans your own caches"
 if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ] || [ ! -d "$HOME" ]; then
     die "HOME is unset or unusable"
+fi
+# Level 4 asks before each step, so it must never sit waiting on a pipe, a
+# cron job or an agent: refuse up front, before anything is cleaned.
+if [ "$REPORT" -eq 0 ] && [ "$LEVEL" -ge 4 ] && [ "$DRY_RUN" -eq 0 ] &&
+    [ "$ASSUME_YES" -eq 0 ] && [ ! -t 0 ]; then
+    die "level 4 asks before each step, but stdin is not a terminal — run it in a terminal, or pass --yes (or --dry-run to preview)"
 fi
 
 # Run every tool from $HOME so none of them picks up a project's local config
@@ -111,6 +136,7 @@ export HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=
 
 BREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
 CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+GRADLE_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
 CACHES="$HOME/Library/Caches"
 XCODE="$HOME/Library/Developer/Xcode"
 SIMULATOR="$HOME/Library/Developer/CoreSimulator"
@@ -301,6 +327,48 @@ guard_app() {
         return 1
     fi
     return 0
+}
+
+# guard_cmdline <label> <substring>... — like guard_app, for processes that are
+# only recognizable by their command line (e.g. a JVM running a Gradle build).
+guard_cmdline() {
+    local label="$1" pattern
+    shift
+    if process_list_visible; then
+        for pattern in "$@"; do
+            if pgrep -a -f "$pattern" >/dev/null 2>&1; then
+                note "skipped: $label is running — stop it and re-run"
+                return 1
+            fi
+        done
+        return 0
+    fi
+    note "skipped: $label may be running (the process list is not visible)"
+    return 1
+}
+
+# ask <caveat> — level 4's gate before a step acts: print what is lost and what
+# it costs to get back, then succeed only on an explicit yes. A dry run never
+# reads (it only previews), --yes never reads, and end of input counts as no.
+# Only ever called from level-4 steps; main refuses level 4 without a terminal.
+ask() {
+    local answer=""
+    note "caveat: $1"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "(dry run: would ask before acting)"
+        return 0
+    fi
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        note "--yes: proceeding"
+        return 0
+    fi
+    printf '    Proceed? [y/N] '
+    IFS= read -r answer || answer=""
+    case "$answer" in
+    y | Y | yes | YES | Yes) return 0 ;;
+    esac
+    note "skipped (answered no)"
+    return 1
 }
 
 # A Docker daemon is "ready" only if the current context's socket already
@@ -541,6 +609,15 @@ l2_updaters() {
     return 0
 }
 
+# Dependency and wrapper downloads plus transformed jars; the next Gradle build
+# re-downloads what it needs. Any running build uses it: a daemon, an
+# in-process --no-daemon build (GradleMain), or the wrapper's launcher.
+l2_gradle() {
+    guard_cmdline "a Gradle build or daemon" GradleDaemon GradleMain GradleWrapperMain || return 0
+    remove_path "$GRADLE_DIR/caches"
+    return 0
+}
+
 l2_quicklook() {
     have qlmanage && run qlmanage -r cache
     return 0
@@ -611,6 +688,164 @@ l3_steam() {
     return 0
 }
 
+# ── level 4: interactive — list, caveat, ask ────────────────────────
+
+# Only containers that are already stopped (exited or dead — never "created",
+# which may be one a `docker run` is still setting up), removed by the exact
+# IDs that were listed, without -f (a container started since then is refused)
+# and without -v (anonymous volumes stay; named volumes are never touched).
+# Level 3's image prune ran while these containers still held their images, so
+# the images they alone used are pruned again once they are gone.
+l4_docker_containers() {
+    local listing ids
+    docker_ready || return 0
+    if ! listing="$(with_timeout 30 docker --context "$DOCKER_CTX" ps --all --no-trunc \
+        --filter status=exited --filter status=dead \
+        --format $'{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}' </dev/null 2>/dev/null)"; then
+        note "could not list containers"
+        STEP_FAILED=1
+        return 0
+    fi
+    ids="$(printf '%s\n' "$listing" | awk -F'\t' '$1 ~ /^[0-9a-f]+$/ { print $1 }')"
+    if [ -z "$ids" ]; then
+        note "no stopped containers"
+        return 0
+    fi
+    printf '%s\n' "$listing" | awk -F'\t' '$1 ~ /^[0-9a-f]+$/ { printf "      %s  (%s; %s)\n", $2, $3, $4 }'
+    ask "removes the stopped containers listed above, anything written inside them, and then the images no container uses any more; volumes are kept, and a devcontainer is recreated (re-running its setup and image pull) on next open" ||
+        return 0
+    # shellcheck disable=SC2086 # one word per listed container ID (hex only)
+    run docker --context "$DOCKER_CTX" container rm $ids
+    run docker --context "$DOCKER_CTX" image prune --all --force
+    return 0
+}
+
+# Only snapshots named com.apple.TimeMachine.<date>.local, each deleted by its
+# date — which tmutil applies to Time Machine snapshots only — so macOS update
+# snapshots (com.apple.os.update-*) can never be named. Never the mount-point
+# form of deletelocalsnapshots, and no sudo.
+l4_time_machine() {
+    local listing dates date count
+    have tmutil || return 0
+    if ! listing="$(tmutil listlocalsnapshots / 2>&1 </dev/null)"; then
+        note "could not list Time Machine local snapshots: $(printf '%s\n' "$listing" | tail -n 1)"
+        STEP_FAILED=1
+        return 0
+    fi
+    dates="$(printf '%s\n' "$listing" |
+        sed -n 's/^com\.apple\.TimeMachine\.\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}-[0-9]\{6\}\)\.local$/\1/p')"
+    if [ -z "$dates" ]; then
+        note "no Time Machine local snapshots"
+        return 0
+    fi
+    count="$(printf '%s\n' "$dates" | wc -l | tr -d ' ')"
+    note "$count Time Machine local snapshot(s), $(printf '%s\n' "$dates" | head -n 1) to $(printf '%s\n' "$dates" | tail -n 1)"
+    ask "deletes them, so files deleted since a snapshot can no longer be restored from this Mac; backups on a Time Machine disk are untouched, and macOS takes new snapshots at the next backup" ||
+        return 0
+    for date in $dates; do
+        run tmutil deletelocalsnapshots "$date"
+    done
+    return 0
+}
+
+# simctl's own selection (--notUsedSinceDays), previewed with its --dry-run.
+l4_sim_runtimes() {
+    local preview rc
+    have xcrun || return 0
+    if ! xcrun --find simctl >/dev/null 2>&1; then
+        note "skipped: simctl is not available (Xcode is not installed)"
+        return 0
+    fi
+    guard_app "Xcode, xcodebuild or Simulator" Xcode xcodebuild Simulator || return 0
+    # simctl reports on stderr, and with nothing to delete it prints "No
+    # matching images found to delete" and exits non-zero, so read the text
+    # (minus its timestamped log noise) before the status.
+    rc=0
+    preview="$(with_timeout 120 xcrun simctl runtime delete \
+        --notUsedSinceDays "$RUNTIME_UNUSED_DAYS" --dry-run </dev/null 2>&1)" || rc=$?
+    preview="$(printf '%s\n' "$preview" | grep -v -E \
+        '^[[:space:]]*$|^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ simctl\[|^\[-\[' || true)"
+    case "$preview" in
+    *"No matching images"*) preview="" ;;
+    *)
+        if [ "$rc" -ne 0 ]; then
+            note "could not list simulator runtimes (simctl runtime delete --dry-run exit $rc):"
+            printf '%s\n' "$preview" | tail -n 3 | sed 's/^/      /'
+            STEP_FAILED=1
+            return 0
+        fi
+        ;;
+    esac
+    if [ -z "$preview" ]; then
+        note "no simulator runtime unused for $RUNTIME_UNUSED_DAYS days"
+        return 0
+    fi
+    printf '%s\n' "$preview" | sed 's/^/      /'
+    ask "deletes the runtimes simctl listed above; simulators that use them, with their installed apps and data, become unavailable and the next cleanup (level 1) deletes them; Xcode re-downloads a runtime (several GB) when needed" ||
+        return 0
+    # The prompt can wait indefinitely, so the guard is checked again.
+    guard_app "Xcode, xcodebuild or Simulator" Xcode xcodebuild Simulator || return 0
+    run xcrun simctl runtime delete --notUsedSinceDays "$RUNTIME_UNUSED_DAYS"
+    return 0
+}
+
+# Overcast's Mac app keeps its data in ~/Library/Containers/<UUID>/Data,
+# found by the container's bundle identifier (exactly the app, never one of
+# its extensions). Prints nothing when it is absent or unreadable.
+overcast_data_dir() {
+    local meta id
+    command -v plutil >/dev/null 2>&1 || return 0
+    for meta in "$HOME/Library/Containers"/*/.com.apple.containermanagerd.metadata.plist; do
+        [ -f "$meta" ] || continue
+        id="$(plutil -extract MCMMetadataIdentifier raw -o - "$meta" 2>/dev/null </dev/null || true)"
+        if [ "$id" = "fm.overcast.overcast" ]; then
+            [ -d "${meta%/*}/Data" ] && printf '%s\n' "${meta%/*}/Data"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Where an unfinished episode download lives until it completes: Overcast's
+# own downloader scratch dir and its background-session download dir.
+overcast_partial_dirs() {
+    printf '%s\n' "$1/tmp/Stratotanker.OCDownloader" \
+        "$1/Library/Caches/com.apple.nsurlsessiond/Downloads/fm.overcast.overcast"
+}
+
+# Only files untouched for PARTIAL_AGE_DAYS in the partial-download dirs;
+# downloaded episodes (Documents) and Overcast's databases are never touched.
+l4_overcast() {
+    local data dir count=0 kb=0 n k
+    data="$(overcast_data_dir)"
+    if [ -z "$data" ]; then
+        note "skipped: Overcast is not installed (or its data is not readable)"
+        return 0
+    fi
+    guard_app "Overcast" Overcast || return 0
+    while IFS= read -r dir; do
+        [ -d "$dir" ] || continue
+        n="$(find "$dir" -type f -mtime +"$PARTIAL_AGE_DAYS" 2>/dev/null | wc -l | tr -d ' ')"
+        k="$(find "$dir" -type f -mtime +"$PARTIAL_AGE_DAYS" -exec du -k {} + 2>/dev/null |
+            awk '{ s += $1 } END { print s + 0 }')"
+        count=$((count + n))
+        kb=$((kb + k))
+    done < <(overcast_partial_dirs "$data")
+    if [ "$count" -eq 0 ]; then
+        note "no partial downloads older than $PARTIAL_AGE_DAYS days"
+        return 0
+    fi
+    note "$count partial download(s) older than $PARTIAL_AGE_DAYS days ($(human_kb "$kb"))"
+    ask "deletes unfinished episode downloads only; downloaded episodes and Overcast's database are kept, and an episode re-downloads if you play it" ||
+        return 0
+    # The prompt can wait indefinitely, so the guard is checked again.
+    guard_app "Overcast" Overcast || return 0
+    while IFS= read -r dir; do
+        remove_old_files "$dir" "$PARTIAL_AGE_DAYS"
+    done < <(overcast_partial_dirs "$data")
+    return 0
+}
+
 # ── report ──────────────────────────────────────────────────────────
 
 # row <action> <label> <path>... — one line per location that exists.
@@ -641,7 +876,7 @@ top_children() {
 }
 
 report() {
-    local snaps
+    local snaps overcast
     printf 'Disk report for %s — %s free\n' "$(tildify "$HOME")" "$(human_kb "$(free_kb)")"
     printf '(levels: which cleanup level clears it; "report" = never touched by this script)\n'
 
@@ -660,6 +895,7 @@ report() {
     row "L2" "Go build cache" "$CACHES/go-build"
     row "L3" "Go module cache" "$HOME/go/pkg/mod"
     row "L2" "Cargo registry + git checkouts" "$CARGO_DIR/registry" "$CARGO_DIR/git"
+    row "L2 (Gradle daemon stopped)" "Gradle caches" "$GRADLE_DIR/caches"
     row "L3 (unused versions)" "mise tool installs" "$HOME/.local/share/mise/installs"
     row "L2" "node-gyp + TypeScript caches" "$CACHES/node-gyp" "$CACHES/typescript"
 
@@ -698,6 +934,13 @@ report() {
         "$HOME/Library/Application Support/Steam/appcache/httpcache" \
         "$HOME/Library/Application Support/Steam/depotcache"
     row "report" "Steam games" "$HOME/Library/Application Support/Steam/steamapps"
+    overcast="$(overcast_data_dir)"
+    if [ -n "$overcast" ]; then
+        row "report" "Overcast downloaded episodes" "$overcast/Documents"
+        row "L4 asks (>${PARTIAL_AGE_DAYS}d old)" "Overcast partial downloads" \
+            "$overcast/tmp/Stratotanker.OCDownloader" \
+            "$overcast/Library/Caches/com.apple.nsurlsessiond/Downloads/fm.overcast.overcast"
+    fi
 
     section "AI tools and models (report only)"
     row "report" "Ollama models" "$HOME/.ollama/models"
@@ -716,7 +959,7 @@ report() {
     if command -v tmutil >/dev/null 2>&1; then
         snaps="$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com\.apple\.TimeMachine' || true)"
         printf '  %11s  %-36s %s\n' "${snaps:-0} snap(s)" "Time Machine local snapshots" \
-            "report (macOS purges them when space runs low)"
+            "L4 asks (Time Machine-named only)"
     fi
 
     section "Largest in ~/Library/Caches"
@@ -756,6 +999,7 @@ step 2 "mise: entire cache" l2_mise
 step 2 "conda: index cache and temp files (never packages)" l2_conda
 step 2 "Go: build cache" l2_go
 step 2 "Cargo: crate archives, extracted sources, git checkouts" l2_cargo
+step 2 "Gradle: dependency, wrapper and transform caches" l2_gradle
 step 2 "Docker: all build cache" l2_docker
 step 2 "Xcode: DerivedData and Xcode cache" l2_xcode
 step 2 "Simulator caches" l2_simulator_caches
@@ -772,6 +1016,11 @@ step 3 "Xcode: device support files (rebuilt when a device connects)" l3_device_
 step 3 "Browser caches (Arc, Dia, Chrome, Firefox)" l3_browsers
 step 3 "Steam caches (not games)" l3_steam
 
+step 4 "Docker: stopped containers (asks; never volumes)" l4_docker_containers
+step 4 "Time Machine: local snapshots (asks; never macOS update snapshots)" l4_time_machine
+step 4 "Xcode: simulator runtimes unused for ${RUNTIME_UNUSED_DAYS} days (asks)" l4_sim_runtimes
+step 4 "Overcast: partial downloads older than ${PARTIAL_AGE_DAYS} days (asks)" l4_overcast
+
 END_KB="$(free_kb)"
 printf '\n'
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -781,7 +1030,7 @@ else
     [ "$delta" -ge 0 ] || delta=0
     printf 'Done: freed ~%s — %s free now.\n' "$(human_kb "$delta")" "$(human_kb "$END_KB")"
 fi
-if [ "$LEVEL" -lt 3 ]; then
+if [ "$LEVEL" -lt 4 ]; then
     printf 'More is available at level %s (preview: --level %s --dry-run; sizes: --report).\n' \
         "$((LEVEL + 1))" "$((LEVEL + 1))"
 fi

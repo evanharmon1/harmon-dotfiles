@@ -11,14 +11,19 @@ after `chezmoi apply`, and the repo's Taskfile runs the checked-out copy:
 | `task clean:disk` | Level 1: garbage only. Safe to run at any time. |
 | `task clean:disk:2` | Level 2: level 1, plus caches that rebuild themselves. |
 | `task clean:disk:3` | Level 3: level 2, plus larger re-downloads and small installed-state changes. |
+| `task clean:disk:4` | Level 4: level 3, then asks before each of four larger deletions. |
 
 Pass flags after `--`. For example, `task clean:disk:3 -- --dry-run` prints every
 step without running it. From a shell, use `disk-cleanup.sh --level 2 --dry-run`
 or `disk-cleanup.sh --report`.
 
+The deployed copy is on `PATH`, so `disk-cleanup.sh` runs from any directory.
+A `task -g` entry point waits on a home-directory Taskfile (issue #87).
+
 ## Levels
 
-Levels are cumulative.
+Levels are cumulative. Levels 1 to 3 never prompt, so `task clean:disk` is safe
+to run unattended. Only level 4 asks anything.
 
 1. **Garbage only (the default).** Removes data that nothing references,
    mostly through each tool's own garbage-collection command: `brew cleanup`
@@ -31,7 +36,10 @@ Levels are cumulative.
    next install or build fetches or rebuilds what it needs. That covers the
    whole Homebrew, uv, npm/npx (except dirs in use), pnpm metadata, pip,
    virtualenv, mise and Go build caches, and the conda index cache (never
-   packages, which envs may link to); Cargo crate archives and sources; all Docker build cache;
+   packages, which envs may link to); Cargo crate archives and sources; the
+   Gradle cache (`~/.gradle/caches`, skipped while any Gradle build or daemon
+   runs); all
+   Docker build cache;
    and the macOS caches: Xcode DerivedData, Simulator caches, the Quick Look
    thumbnail cache, iOS/iPadOS firmware downloads, VS Code and Notion updater
    payloads, and `~/Library/Logs` files older than 30 days.
@@ -40,14 +48,45 @@ Levels are cumulative.
    connects), and the Arc, Dia, Chrome, Firefox and Steam caches. It also makes
    two small installed-state changes: `brew autoremove` (unused dependencies)
    and `mise prune --tools` (tool versions no config selects).
+4. **Interactive.** Runs levels 1 to 3 without asking, then goes through four
+   larger deletions one at a time. Each step lists what it found, prints a
+   one-line caveat saying what is lost and what it costs to get back, and
+   asks `Proceed? [y/N]`. Anything but a yes skips the step. A step guarded by
+   a running app (Overcast, Xcode or Simulator) checks again after the yes,
+   because the prompt can wait indefinitely.
+
+   | Step | What it deletes | Cost to get it back |
+   | --- | --- | --- |
+   | Docker containers | Stopped (exited or dead) containers, by the IDs it listed, then the images no container uses any more. Never with `-f`, never volumes. | Anything written inside them is gone. A devcontainer is recreated, and its setup re-runs, on next open. |
+   | Time Machine | Local snapshots named `com.apple.TimeMachine.<date>.local`, one `tmutil deletelocalsnapshots <date>` each, without `sudo`. | Files deleted since a snapshot can no longer be restored from this Mac. Backups on a Time Machine disk are untouched. |
+   | Simulator runtimes | Runtimes that `xcrun simctl runtime delete --notUsedSinceDays 90` selects. Its `--dry-run` list is shown first. | Simulators that use a deleted runtime, with their installed apps and data, become unavailable, and the next cleanup's level 1 deletes them. Xcode re-downloads a runtime (several GB) when needed. |
+   | Overcast | Unfinished episode downloads older than 7 days, while Overcast is quit. | An episode re-downloads if you play it. Downloaded episodes and Overcast's database are kept. |
+
+   `--yes` answers yes to every prompt. Level 4 never waits on a pipe: when
+   stdin is not a terminal it refuses to start, and cleans nothing, unless
+   `--yes` or `--dry-run` is given. A dry run lists each step's candidates and
+   asks nothing.
 
 ## What it never does
 
-The script never touches Docker containers or volumes, git checkouts, AI
-agent session history (Codex and Claude Code), model stores (Ollama, LM Studio,
-Hugging Face), uv-managed Pythons, conda envs, iOS device backups, Time Machine
-local snapshots, `~/Downloads`, the Trash, or system-managed caches.
-`--report` sizes many of these so you can decide about them yourself.
+At every level, the script never touches these:
+
+- Docker volumes and running containers. Only level 4 removes containers, and
+  only stopped ones that it listed and you confirmed.
+- macOS update snapshots (`com.apple.os.update-*`). Level 4 deletes only
+  snapshots that Time Machine named, by date.
+- Git checkouts, AI agent session history (Codex and Claude Code), and model
+  stores (Ollama, LM Studio, Hugging Face).
+- uv-managed Pythons, conda envs and iOS device backups.
+- Downloaded podcast episodes, `~/Downloads` and the Trash.
+- System-managed caches.
+
+It never uses `sudo`. `--report` sizes many of these so you can decide about
+them yourself.
+
+`docker system prune -a` from issue #139 is not used. Level 3's
+`image prune --all` already covers the images, and level 4 covers stopped
+containers, with a prompt.
 
 A step is skipped rather than forced in these cases:
 
@@ -64,4 +103,7 @@ Every Docker call names the context it checked, and that context's own builder. 
 than macOS.
 
 `task test:disk-cleanup`, part of `task verify`, exercises each level, dry run,
-report and guard against a fake `$HOME` with every tool stubbed.
+report and guard against a fake `$HOME` with every tool stubbed. Level 4 is
+tested with `--yes`, without a terminal (it must refuse), and on a real
+pseudo-terminal that answers each prompt. A sandbox without pseudo-terminals
+skips that last case.

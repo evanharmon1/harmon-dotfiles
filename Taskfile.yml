@@ -839,7 +839,7 @@ tasks:
       - ./dot_local/bin/executable_disk-cleanup.sh --level 1 {{.CLI_ARGS}}
 
   clean:disk:2:
-    desc: "Mac disk cleanup, level 2: + rebuildable caches (brew/uv/npm/pip/conda/Go/Cargo, Docker build cache, DerivedData, logs >30d)"
+    desc: "Mac disk cleanup, level 2: + rebuildable caches (brew/uv/npm/pip/conda/Go/Cargo/Gradle, Docker build cache, DerivedData, logs >30d)"
     cmds:
       - ./dot_local/bin/executable_disk-cleanup.sh --level 2 {{.CLI_ARGS}}
 
@@ -847,6 +847,12 @@ tasks:
     desc: "Mac disk cleanup, level 3: + unused Docker images, Go modules, brew autoremove, mise prune, device support, browser/Steam caches"
     cmds:
       - ./dot_local/bin/executable_disk-cleanup.sh --level 3 {{.CLI_ARGS}}
+
+  clean:disk:4:
+    desc: "Mac disk cleanup, level 4: + asks step by step — stopped Docker containers, Time Machine local snapshots, old simulator runtimes, Overcast partial downloads ('-- --yes' skips the prompts)"
+    interactive: true
+    cmds:
+      - ./dot_local/bin/executable_disk-cleanup.sh --level 4 {{.CLI_ARGS}}
 
   clean:disk:report:
     desc: "Size common Mac space hogs (caches, Docker VMs, Xcode, Steam, models, Time Machine snapshots) and which cleanup level clears each — changes nothing"
