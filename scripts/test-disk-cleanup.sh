@@ -62,16 +62,31 @@ printf 'xcrun %s\n' "$*" >>"$CALLS"
 exit 0
 EOF
 
-# pgrep -x <name>: launchd is visible unless PGREP_HIDDEN=1; any name listed
-# in PGREP_RUNNING (comma-separated) is running.
+# Mirrors macOS pgrep: without -a it excludes its own ancestors, so launchd
+# (everyone's ancestor) is found only with -a, and never when PGREP_HIDDEN=1.
+# -x <name> matches names in PGREP_RUNNING (comma-separated); -f <pattern>
+# matches substrings of the command lines in PGREP_CMDLINES (comma-separated).
 cat >"$bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
-name="${2:-}"
-if [ "$name" = launchd ]; then
-    [ "${PGREP_HIDDEN:-0}" = 1 ] && exit 1
-    exit 0
+ancestors=0 full=0
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+    -a) ancestors=1 ;;
+    -f) full=1 ;;
+    esac
+    shift
+done
+target="${1:-}"
+if [ "$full" = 1 ]; then
+    case ",${PGREP_CMDLINES:-}," in *"$target"*) exit 0 ;; esac
+    exit 1
 fi
-case ",${PGREP_RUNNING:-}," in *",$name,"*) exit 0 ;; esac
+if [ "$target" = launchd ]; then
+    [ "${PGREP_HIDDEN:-0}" = 1 ] && exit 1
+    [ "$ancestors" = 1 ] && exit 0
+    exit 1
+fi
+case ",${PGREP_RUNNING:-}," in *",$target,"*) exit 0 ;; esac
 exit 1
 EOF
 
@@ -107,7 +122,8 @@ make_home() {
         "$c/com.microsoft.VSCode.ShipIt" "$c/notion-updater" "$c/com.apple.dt.Xcode" \
         "$c/Google/Chrome" "$c/Firefox" "$c/Mozilla" "$c/Arc" "$c/company.thebrowser.Browser" \
         "$c/Dia" "$c/Steam" "$c/CloudKit" \
-        "$home/.npm/_npx" "$home/.cargo/registry/cache" "$home/.cargo/registry/src" \
+        "$home/.npm/_npx/oldidle" "$home/.npm/_npx/inuse" "$home/.npm/_npx/fresh" \
+        "$home/.cargo/registry/cache" "$home/.cargo/registry/src" \
         "$home/.cargo/registry/index" "$home/.cargo/git/checkouts" "$home/.cargo/bin" \
         "$home/Library/Developer/Xcode/DerivedData/App" \
         "$home/Library/Developer/Xcode/iOS DeviceSupport/18.0" \
@@ -129,6 +145,7 @@ make_home() {
         "$home/.cargo/bin" "$home/git/project/node_modules" "$home/Downloads" "$home/.Trash"; do
         echo data >"$d/file"
     done
+    old "$home/.npm/_npx/oldidle" "$home/.npm/_npx/inuse"
     echo old >"$home/Library/Logs/DiagnosticReports/old.crash"
     old "$home/Library/Logs/DiagnosticReports/old.crash"
     echo new >"$home/Library/Logs/DiagnosticReports/new.crash"
@@ -152,7 +169,7 @@ run_cleanup() {
     rc=0
     out="$(env -i HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" CALLS="$calls" \
         DOCKER_SOCK="${DOCKER_SOCK:-$tmp/no.sock}" PGREP_RUNNING="${PGREP_RUNNING:-}" \
-        PGREP_HIDDEN="${PGREP_HIDDEN:-0}" FAIL_TOOL="${FAIL_TOOL:-}" \
+        PGREP_HIDDEN="${PGREP_HIDDEN:-0}" PGREP_CMDLINES="${PGREP_CMDLINES:-}" FAIL_TOOL="${FAIL_TOOL:-}" \
         FAKE_OS="${FAKE_OS:-Darwin}" FAKE_UID="${FAKE_UID:-501}" \
         bash "$script" "$@" 2>&1)" || rc=$?
 }
@@ -211,7 +228,7 @@ if [ "$docker_live" -eq 1 ]; then
 fi
 not_called '--all|--prune=all|uv cache clean|clean --force|autoremove|modcache|qlmanage|go clean'
 gone .cache/devkit-verify-tmp-l1
-for p in Library/Caches/pip Library/Caches/pnpm .npm/_npx Library/Developer/Xcode/DerivedData \
+for p in Library/Caches/pip Library/Caches/pnpm .npm/_npx/oldidle Library/Developer/Xcode/DerivedData \
     "Library/Developer/Xcode/iOS DeviceSupport" Library/Caches/Google/Chrome Library/Caches/Steam \
     Library/Logs/DiagnosticReports/old.crash Library/Caches/com.microsoft.VSCode.ShipIt; do
     kept "$p"
@@ -220,7 +237,8 @@ assert_protected
 
 echo "==> level 2: rebuildable caches go, level-3 targets stay"
 case=level2
-DOCKER_SOCK="$live_sock" run_cleanup "$case" --level 2
+DOCKER_SOCK="$live_sock" PGREP_CMDLINES="node $tmp/home.level2/.npm/_npx/inuse/node_modules/.bin/srv" \
+    run_cleanup "$case" --level 2
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 called "brew cleanup --prune=all NO_AUTOREMOVE=1"
 called "uv cache clean"
@@ -231,14 +249,15 @@ called "qlmanage -r cache"
 [ "$docker_live" -eq 0 ] || called "docker builder prune --all --force"
 not_called 'image prune --all|autoremove|modcache|mise prune'
 for p in Library/Caches/pip Library/Caches/pnpm Library/Caches/node-gyp Library/Caches/puccinialin \
-    .npm/_npx .cargo/registry/cache .cargo/registry/src .cargo/git/checkouts \
+    .npm/_npx/oldidle .cargo/registry/cache .cargo/registry/src .cargo/git/checkouts \
     Library/Developer/Xcode/DerivedData Library/Caches/com.apple.dt.Xcode \
     Library/Developer/CoreSimulator/Caches "Library/iTunes/iPhone Software Updates" \
     Library/Caches/com.microsoft.VSCode.ShipIt Library/Caches/notion-updater \
     Library/Logs/DiagnosticReports/old.crash; do
     gone "$p"
 done
-for p in "Library/Developer/Xcode/iOS DeviceSupport" Library/Caches/Google/Chrome Library/Caches/Steam; do
+for p in "Library/Developer/Xcode/iOS DeviceSupport" Library/Caches/Google/Chrome Library/Caches/Steam \
+    .npm/_npx/inuse .npm/_npx/fresh; do
     kept "$p"
 done
 assert_protected
@@ -279,7 +298,7 @@ PGREP_HIDDEN=1 run_cleanup "$case" --level 3
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 for p in Library/Developer/Xcode/DerivedData "Library/Developer/Xcode/iOS DeviceSupport" \
     Library/Caches/Google/Chrome Library/Caches/Firefox Library/Caches/Steam \
-    Library/Caches/com.microsoft.VSCode.ShipIt .cargo/registry/cache; do
+    Library/Caches/com.microsoft.VSCode.ShipIt .cargo/registry/cache .npm/_npx/oldidle; do
     kept "$p"
 done
 gone Library/Caches/pip

@@ -246,12 +246,18 @@ remove_old_files() {
     return 0
 }
 
-# True when any named process is running — or when we cannot tell: launchd
-# (pid 1) is always running, so not seeing it means the process list is hidden.
+# launchd (pid 1) is always running, so not seeing it means the process list
+# is hidden (e.g. a sandbox). -a is required: macOS pgrep otherwise excludes
+# its own ancestors, and launchd is everyone's ancestor.
+process_list_visible() {
+    command -v pgrep >/dev/null 2>&1 || return 1
+    pgrep -a -x launchd >/dev/null 2>&1
+}
+
+# True when any named process is running — or when we cannot tell.
 app_running() {
     local name
-    command -v pgrep >/dev/null 2>&1 || return 0
-    pgrep -x launchd >/dev/null 2>&1 || return 0
+    process_list_visible || return 0
     for name in "$@"; do
         if pgrep -x "$name" >/dev/null 2>&1; then
             return 0
@@ -404,11 +410,34 @@ l2_go() {
     return 0
 }
 
+# npx run dirs (~/.npm/_npx/<hash>), one at a time: keep any a running process
+# was started from (e.g. an npx MCP server) and any touched in the last hour,
+# since npx may be installing into it right now (e.g. a commitlint hook).
+remove_npx_entries() {
+    local dir="$HOME/.npm/_npx" entry
+    [ -d "$dir" ] || return 0
+    if ! process_list_visible; then
+        note "skipped: ~/.npm/_npx (process list not visible, so in-use entries can't be told apart)"
+        return 0
+    fi
+    for entry in "$dir"/*; do
+        [ -d "$entry" ] || continue
+        if pgrep -f "_npx/${entry##*/}" >/dev/null 2>&1; then
+            note "kept $(tildify "$entry"): a running process uses it"
+        elif [ -n "$(find "$entry" -maxdepth 0 -mmin -60 2>/dev/null)" ]; then
+            note "kept $(tildify "$entry"): changed in the last hour"
+        else
+            remove_path "$entry"
+        fi
+    done
+    return 0
+}
+
 l2_node() {
     if have npm; then
         run npm cache clean --force
     fi
-    remove_path "$HOME/.npm/_npx"
+    remove_npx_entries
     remove_path "$CACHES/pnpm"
     remove_path "$CACHES/node-gyp"
     remove_path "$CACHES/typescript"
