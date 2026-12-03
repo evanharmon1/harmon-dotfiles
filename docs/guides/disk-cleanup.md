@@ -37,7 +37,8 @@ to run unattended. Only level 4 asks anything.
    whole Homebrew, uv, npm/npx (except dirs in use), pnpm metadata, pip,
    virtualenv, mise and Go build caches, and the conda index cache (never
    packages, which envs may link to); Cargo crate archives and sources; the
-   Gradle cache (`~/.gradle/caches`, skipped while a Gradle daemon runs); all
+   Gradle cache (`~/.gradle/caches`, skipped while any Gradle build or daemon
+   runs); all
    Docker build cache;
    and the macOS caches: Xcode DerivedData, Simulator caches, the Quick Look
    thumbnail cache, iOS/iPadOS firmware downloads, VS Code and Notion updater
@@ -50,13 +51,15 @@ to run unattended. Only level 4 asks anything.
 4. **Interactive.** Runs levels 1 to 3 without asking, then goes through four
    larger deletions one at a time. Each step lists what it found, prints a
    one-line caveat saying what is lost and what it costs to get back, and
-   asks `Proceed? [y/N]`. Anything but a yes skips the step.
+   asks `Proceed? [y/N]`. Anything but a yes skips the step. A step guarded by
+   a running app (Overcast, Xcode or Simulator) checks again after the yes,
+   because the prompt can wait indefinitely.
 
    | Step | What it deletes | Cost to get it back |
    | --- | --- | --- |
    | Docker containers | Stopped (exited or dead) containers, by the IDs it listed. Never with `-f`, never volumes. | Anything written inside them is gone. A devcontainer is recreated, and its setup re-runs, on next open. |
    | Time Machine | Local snapshots named `com.apple.TimeMachine.<date>.local`, one `tmutil deletelocalsnapshots <date>` each, without `sudo`. | Files deleted since a snapshot can no longer be restored from this Mac. Backups on a Time Machine disk are untouched. |
-   | Simulator runtimes | Runtimes that `xcrun simctl runtime delete --notUsedSinceDays 90` selects. Its `--dry-run` list is shown first. | Xcode re-downloads a runtime (several GB) when a simulator needs it again. |
+   | Simulator runtimes | Runtimes that `xcrun simctl runtime delete --notUsedSinceDays 90` selects. Its `--dry-run` list is shown first. | Simulators that use a deleted runtime, with their installed apps and data, become unavailable, and the next cleanup's level 1 deletes them. Xcode re-downloads a runtime (several GB) when needed. |
    | Overcast | Unfinished episode downloads older than 7 days, while Overcast is quit. | An episode re-downloads if you play it. Downloaded episodes and Overcast's database are kept. |
 
    `--yes` answers yes to every prompt. Level 4 never waits on a pipe: when

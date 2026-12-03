@@ -329,14 +329,22 @@ guard_app() {
     return 0
 }
 
-# guard_cmdline <label> <pattern> — like guard_app, for processes that are only
-# recognizable by their command line (e.g. a JVM running the Gradle daemon).
+# guard_cmdline <label> <substring>... — like guard_app, for processes that are
+# only recognizable by their command line (e.g. a JVM running a Gradle build).
 guard_cmdline() {
-    if ! process_list_visible || pgrep -a -f "$2" >/dev/null 2>&1; then
-        note "skipped: $1 is running (or the process list is not visible) — stop it and re-run"
-        return 1
+    local label="$1" pattern
+    shift
+    if process_list_visible; then
+        for pattern in "$@"; do
+            if pgrep -a -f "$pattern" >/dev/null 2>&1; then
+                note "skipped: $label is running — stop it and re-run"
+                return 1
+            fi
+        done
+        return 0
     fi
-    return 0
+    note "skipped: $label may be running (the process list is not visible)"
+    return 1
 }
 
 # ask <caveat> — level 4's gate before a step acts: print what is lost and what
@@ -602,9 +610,10 @@ l2_updaters() {
 }
 
 # Dependency and wrapper downloads plus transformed jars; the next Gradle build
-# re-downloads what it needs. A running daemon holds locks inside it.
+# re-downloads what it needs. Any running build uses it: a daemon, an
+# in-process --no-daemon build (GradleMain), or the wrapper's launcher.
 l2_gradle() {
-    guard_cmdline "a Gradle daemon" GradleDaemon || return 0
+    guard_cmdline "a Gradle build or daemon" GradleDaemon GradleMain GradleWrapperMain || return 0
     remove_path "$GRADLE_DIR/caches"
     return 0
 }
@@ -713,10 +722,15 @@ l4_docker_containers() {
 # snapshots (com.apple.os.update-*) can never be named. Never the mount-point
 # form of deletelocalsnapshots, and no sudo.
 l4_time_machine() {
-    local dates date count
+    local listing dates date count
     have tmutil || return 0
-    dates="$(tmutil listlocalsnapshots / 2>/dev/null </dev/null |
-        sed -n 's/^com\.apple\.TimeMachine\.\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}-[0-9]\{6\}\)\.local$/\1/p' || true)"
+    if ! listing="$(tmutil listlocalsnapshots / 2>&1 </dev/null)"; then
+        note "could not list Time Machine local snapshots: $(printf '%s\n' "$listing" | tail -n 1)"
+        STEP_FAILED=1
+        return 0
+    fi
+    dates="$(printf '%s\n' "$listing" |
+        sed -n 's/^com\.apple\.TimeMachine\.\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}-[0-9]\{6\}\)\.local$/\1/p')"
     if [ -z "$dates" ]; then
         note "no Time Machine local snapshots"
         return 0
@@ -764,8 +778,10 @@ l4_sim_runtimes() {
         return 0
     fi
     printf '%s\n' "$preview" | sed 's/^/      /'
-    ask "deletes the runtimes simctl listed above; Xcode re-downloads one (several GB) when a simulator needs it again" ||
+    ask "deletes the runtimes simctl listed above; simulators that use them, with their installed apps and data, become unavailable and the next cleanup (level 1) deletes them; Xcode re-downloads a runtime (several GB) when needed" ||
         return 0
+    # The prompt can wait indefinitely, so the guard is checked again.
+    guard_app "Xcode, xcodebuild or Simulator" Xcode xcodebuild Simulator || return 0
     run xcrun simctl runtime delete --notUsedSinceDays "$RUNTIME_UNUSED_DAYS"
     return 0
 }
@@ -819,6 +835,8 @@ l4_overcast() {
     note "$count partial download(s) older than $PARTIAL_AGE_DAYS days ($(human_kb "$kb"))"
     ask "deletes unfinished episode downloads only; downloaded episodes and Overcast's database are kept, and an episode re-downloads if you play it" ||
         return 0
+    # The prompt can wait indefinitely, so the guard is checked again.
+    guard_app "Overcast" Overcast || return 0
     while IFS= read -r dir; do
         remove_old_files "$dir" "$PARTIAL_AGE_DAYS"
     done < <(overcast_partial_dirs "$data")

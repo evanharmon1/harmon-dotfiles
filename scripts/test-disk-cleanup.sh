@@ -102,6 +102,15 @@ while [ "$#" -gt 1 ]; do
     shift
 done
 target="${1:-}"
+# PGREP_LATE=<name>:<n> — <name> starts running after its first <n> lookups
+# (e.g. an app launched while the script waits at a prompt).
+if [ -n "${PGREP_LATE:-}" ] && [ "$target" = "${PGREP_LATE%%:*}" ]; then
+    counter="$CALLS.pgrep-late"
+    seen="$(cat "$counter" 2>/dev/null || echo 0)"
+    echo "$((seen + 1))" >"$counter"
+    [ "$seen" -ge "${PGREP_LATE##*:}" ] && exit 0
+    exit 1
+fi
 if [ "$full" = 1 ]; then
     case ",${PGREP_CMDLINES:-}," in *"$target"*) exit 0 ;; esac
     if [ "$ancestors" = 1 ]; then
@@ -123,6 +132,10 @@ EOF
 cat >"$bin/tmutil" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = listlocalsnapshots ]; then
+    if [ "${TMUTIL_FAIL:-0}" = 1 ]; then
+        echo "Failed to list snapshots: Operation not permitted" >&2
+        exit 1
+    fi
     printf 'Snapshots for disk /:\n'
     printf 'com.apple.TimeMachine.2026-11-30-120000.local\n'
     printf 'com.apple.os.update-0A1B2C3D4E5F\n'
@@ -235,6 +248,7 @@ run_cleanup() {
     out="$(env -i HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" CALLS="$calls" \
         DOCKER_SOCK="${DOCKER_SOCK:-$tmp/no.sock}" PGREP_RUNNING="${PGREP_RUNNING:-}" \
         PGREP_HIDDEN="${PGREP_HIDDEN:-0}" PGREP_CMDLINES="${PGREP_CMDLINES:-}" \
+        PGREP_LATE="${PGREP_LATE:-}" TMUTIL_FAIL="${TMUTIL_FAIL:-0}" \
         PGREP_ANCESTOR_CMDLINES="${PGREP_ANCESTOR_CMDLINES:-}" FAIL_TOOL="${FAIL_TOOL:-}" \
         SIM_RUNTIMES="${SIM_RUNTIMES:-old}" \
         FAKE_OS="${FAKE_OS:-Darwin}" FAKE_UID="${FAKE_UID:-501}" \
@@ -513,13 +527,17 @@ done
 kept Library/Caches/pip
 assert_protected
 
-echo "==> a running Gradle daemon keeps the Gradle cache"
-case=gradle
-PGREP_CMDLINES="java -cp gradle-daemon-main.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10" \
-    run_cleanup "$case" --level 2
-[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
-kept .gradle/caches/modules-2/file
-gone Library/Caches/pip
+echo "==> a running Gradle daemon, in-process build or wrapper keeps the Gradle cache"
+for cmdline in "java -cp gradle-daemon-main.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10" \
+    "java -cp gradle-launcher.jar org.gradle.launcher.GradleMain --no-daemon build" \
+    "java -cp gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain build"; do
+    case="gradle-${cmdline##*.}"
+    case="${case%% *}"
+    PGREP_CMDLINES="$cmdline" run_cleanup "$case" --level 2
+    [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+    kept .gradle/caches/modules-2/file
+    gone Library/Caches/pip
+done
 
 echo "==> level 4 without a terminal refuses before cleaning anything"
 case=l4notty
@@ -544,6 +562,8 @@ gone "$OC_DOWNLOADER/old.part"
 gone "$OC_SESSION/CFNetworkDownload_old.tmp"
 grep -q -- '--yes: proceeding' <<<"$out" || fail "[$case] --yes not reported"
 grep -q 'caveat: ' <<<"$out" || fail "[$case] no caveat printed"
+grep -q 'simulators that use them.*become unavailable' <<<"$out" ||
+    fail "[$case] runtime caveat does not disclose the simulator data it orphans"
 assert_protected
 
 echo "==> level 4 dry run needs no terminal, lists candidates and changes nothing"
@@ -566,6 +586,22 @@ PGREP_RUNNING=Overcast run_cleanup "$case" --level 4 --yes
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 kept "$OC_SESSION/CFNetworkDownload_old.tmp"
 kept "$OC_DOWNLOADER/old.part"
+
+echo "==> level 4 re-checks Overcast after the prompt, right before deleting"
+case=l4overcastlate
+PGREP_LATE="Overcast:1" run_cleanup "$case" --level 4 --yes
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+kept "$OC_SESSION/CFNetworkDownload_old.tmp"
+kept "$OC_DOWNLOADER/old.part"
+grep -q 'skipped: Overcast is running' <<<"$out" || fail "[$case] late start not reported"
+
+echo "==> level 4: an unreadable snapshot list fails the step, never reads as none"
+case=l4tmfail
+TMUTIL_FAIL=1 run_cleanup "$case" --level 4 --yes
+[ "$rc" -eq 1 ] || fail "[$case] expected exit 1, got $rc"$'\n'"$out"
+grep -q 'could not list Time Machine local snapshots' <<<"$out" || fail "[$case] failure not reported"
+not_called 'tmutil'
+grep -q -- '- Time Machine' <<<"$out" || fail "[$case] step missing from failure summary"
 
 echo "==> level 4: no unused simulator runtime is nothing to do, not a failure"
 case=l4noruntime
