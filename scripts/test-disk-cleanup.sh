@@ -55,14 +55,33 @@ case "$1 ${2:-}" in
 "context show") echo fake; exit 0 ;;
 "info "*) exit 0 ;;
 "buildx version") exit 0 ;;
+"ps --all")
+    # Stopped containers (a read, so not logged); a non-ID line is ignored.
+    printf 'c0ffee01\told-devcontainer\tmcr/devcontainers/base\tExited (0) 3 weeks ago\n'
+    printf 'WARNING: not a container line\n'
+    exit 0
+    ;;
 esac
 printf 'docker %s\n' "$all" >>"$CALLS"
 exit 0
 EOF
 
+# `simctl runtime delete ... --dry-run` is a read: it prints a candidate and
+# is not logged.
 cat >"$bin/xcrun" <<'EOF'
 #!/usr/bin/env bash
 [ "$1" = --find ] && exit 0
+case " $* " in
+*" runtime delete "*" --dry-run "*)
+    # Real simctl exits 2 with this text when nothing matches.
+    if [ "${SIM_RUNTIMES:-old}" = none ]; then
+        echo "No matching images found to delete" >&2
+        exit 2
+    fi
+    echo "Would delete: iOS 17.0 (21A328) - 4F1A0D3E-0000-0000-0000-000000000000"
+    exit 0
+    ;;
+esac
 printf 'xcrun %s\n' "$*" >>"$CALLS"
 exit 0
 EOF
@@ -99,9 +118,28 @@ case ",${PGREP_RUNNING:-}," in *",$target,"*) exit 0 ;; esac
 exit 1
 EOF
 
+# Lists two Time Machine snapshots and a macOS update snapshot (reads are not
+# logged); every other subcommand is logged.
 cat >"$bin/tmutil" <<'EOF'
 #!/usr/bin/env bash
-printf 'Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-01-000000.local\n'
+if [ "${1:-}" = listlocalsnapshots ]; then
+    printf 'Snapshots for disk /:\n'
+    printf 'com.apple.TimeMachine.2026-11-30-120000.local\n'
+    printf 'com.apple.os.update-0A1B2C3D4E5F\n'
+    printf 'com.apple.TimeMachine.2026-12-01-000000.local\n'
+    exit 0
+fi
+printf 'tmutil %s\n' "$*" >>"$CALLS"
+exit 0
+EOF
+
+# A container's metadata plist holds its bundle identifier as plain text in
+# the fixture; this stands in for `plutil -extract MCMMetadataIdentifier raw`.
+cat >"$bin/plutil" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = -extract ] && [ "${2:-}" = MCMMetadataIdentifier ] || exit 1
+eval "file=\${$#}"
+cat -- "$file"
 EOF
 
 cat >"$bin/uname" <<'EOF'
@@ -145,15 +183,32 @@ make_home() {
         "$home/Library/Logs/DiagnosticReports" \
         "$home/.codex/sessions" "$home/.claude/projects" "$home/.ollama/models" \
         "$home/.cache/uv" "$home/.cache/huggingface" "$home/.Trash" "$home/Downloads" \
-        "$home/git/project/node_modules"
+        "$home/git/project/node_modules" \
+        "$home/.gradle/caches/modules-2" "$home/.gradle/wrapper/dists"
     local d
     for d in "$c"/* "$c/Google/Chrome" "$home/.codex/sessions" "$home/.ollama/models" \
         "$home/Library/Application Support/Steam/steamapps/common/Game" \
         "$home/Library/Developer/Xcode/Archives/App" \
         "$home/Library/Application Support/MobileSync/Backup/device" \
-        "$home/.cargo/bin" "$home/git/project/node_modules" "$home/Downloads" "$home/.Trash"; do
+        "$home/.cargo/bin" "$home/git/project/node_modules" "$home/Downloads" "$home/.Trash" \
+        "$home/.gradle/caches/modules-2" "$home/.gradle/wrapper/dists"; do
         echo data >"$d/file"
     done
+    # Overcast's Mac app container (found by bundle ID) and one of its
+    # extensions' containers, which shares the partial-download layout.
+    local oc="$home/Library/Containers/OC-APP/Data" ext="$home/Library/Containers/OC-WIDGET/Data"
+    local sess="Library/Caches/com.apple.nsurlsessiond/Downloads/fm.overcast.overcast"
+    mkdir -p "$oc/Documents" "$oc/tmp/Stratotanker.OCDownloader" "$oc/$sess" "$ext/$sess"
+    echo fm.overcast.overcast >"$home/Library/Containers/OC-APP/.com.apple.containermanagerd.metadata.plist"
+    echo fm.overcast.overcast.widget >"$home/Library/Containers/OC-WIDGET/.com.apple.containermanagerd.metadata.plist"
+    echo episode >"$oc/Documents/1039560538534212.mp3"
+    echo db >"$oc/Documents/db.sqlite"
+    echo part >"$oc/tmp/Stratotanker.OCDownloader/old.part"
+    echo part >"$oc/$sess/CFNetworkDownload_old.tmp"
+    echo part >"$oc/$sess/CFNetworkDownload_new.tmp"
+    echo part >"$ext/$sess/CFNetworkDownload_old.tmp"
+    old "$oc/Documents/1039560538534212.mp3" "$oc/tmp/Stratotanker.OCDownloader/old.part" \
+        "$oc/$sess/CFNetworkDownload_old.tmp" "$ext/$sess/CFNetworkDownload_old.tmp"
     old "$home/.npm/_npx/oldidle" "$home/.npm/_npx/inuse"
     echo old >"$home/Library/Logs/DiagnosticReports/old.crash"
     old "$home/Library/Logs/DiagnosticReports/old.crash"
@@ -181,6 +236,7 @@ run_cleanup() {
         DOCKER_SOCK="${DOCKER_SOCK:-$tmp/no.sock}" PGREP_RUNNING="${PGREP_RUNNING:-}" \
         PGREP_HIDDEN="${PGREP_HIDDEN:-0}" PGREP_CMDLINES="${PGREP_CMDLINES:-}" \
         PGREP_ANCESTOR_CMDLINES="${PGREP_ANCESTOR_CMDLINES:-}" FAIL_TOOL="${FAIL_TOOL:-}" \
+        SIM_RUNTIMES="${SIM_RUNTIMES:-old}" \
         FAKE_OS="${FAKE_OS:-Darwin}" FAKE_UID="${FAKE_UID:-501}" \
         bash "$script" "$@" 2>&1)" || rc=$?
 }
@@ -203,11 +259,69 @@ assert_protected() {
         "Library/Application Support/MobileSync/Backup/device/file" \
         Library/Caches/CloudKit/file .cargo/registry/index .cargo/bin/file \
         git/project/node_modules/file Downloads/file .Trash/file \
-        Library/Logs/DiagnosticReports/new.crash .cache/harmon-init-verify-tmp-2/f; do
+        Library/Logs/DiagnosticReports/new.crash .cache/harmon-init-verify-tmp-2/f \
+        .gradle/wrapper/dists/file Library/Containers/OC-APP/Data/Documents/1039560538534212.mp3 \
+        Library/Containers/OC-APP/Data/Documents/db.sqlite "$OC_SESSION/CFNetworkDownload_new.tmp" \
+        "Library/Containers/OC-WIDGET/Data/${OC_SESSION#*/Data/}/CFNetworkDownload_old.tmp"; do
         kept "$p"
     done
     [ -f "$tmp/outside.$case/keep" ] || fail "[$case] followed a symlink out of the cache dir"
     [ -L "$home/Library/Caches/virtualenv" ] || fail "[$case] removed a symlinked cache path"
+}
+
+OC_SESSION="Library/Containers/OC-APP/Data/Library/Caches/com.apple.nsurlsessiond/Downloads/fm.overcast.overcast"
+OC_DOWNLOADER="Library/Containers/OC-APP/Data/tmp/Stratotanker.OCDownloader"
+
+# run_tty <case> <answers> [args...] — like run_cleanup, but on a pseudo-
+# terminal that answers each level-4 prompt: <answers> is "<title word>=<y|n>,..."
+# matched against the step's "==> [L4] <title>" header; unmatched prompts get n.
+cat >"$tmp/pty-run.py" <<'PYEOF'
+import os, pty, re, select, sys, time
+answers = [kv.split("=", 1) for kv in os.environ.pop("ANSWERS", "").split(",") if "=" in kv]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+buf, done, deadline = "", 0, time.time() + 120
+while True:
+    if time.time() > deadline:
+        os.kill(pid, 9)
+        sys.stdout.write("\npty-run: timed out waiting for the script\n")
+        sys.exit(124)
+    ready, _, _ = select.select([fd], [], [], 1)
+    if not ready:
+        continue
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    text = data.decode(errors="replace")
+    sys.stdout.write(text)
+    buf += text
+    while True:
+        at = buf.find("[y/N] ", done)
+        if at < 0:
+            break
+        titles = re.findall(r"==> \[L4\] ([^\r\n]*)", buf[:at])
+        title = titles[-1] if titles else ""
+        reply = next((a for k, a in answers if k in title), "n")
+        os.write(fd, (reply + "\n").encode())
+        done = at + 6
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+PYEOF
+
+run_tty() {
+    local name="$1" answers="$2"
+    shift 2
+    make_home "$name"
+    "${SETUP:-true}"
+    rc=0
+    out="$(env -i HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" CALLS="$calls" \
+        DOCKER_SOCK="${DOCKER_SOCK:-$tmp/no.sock}" PGREP_RUNNING="${PGREP_RUNNING:-}" \
+        PGREP_HIDDEN=0 ANSWERS="$answers" FAKE_OS=Darwin FAKE_UID=501 \
+        "$python" -I "$tmp/pty-run.py" bash "$script" "$@" 2>&1)" || rc=$?
 }
 
 # A real unix socket stands in for a running Docker daemon.
@@ -264,11 +378,11 @@ for p in Library/Caches/pip Library/Caches/pnpm Library/Caches/node-gyp Library/
     Library/Developer/Xcode/DerivedData Library/Caches/com.apple.dt.Xcode \
     Library/Developer/CoreSimulator/Caches "Library/iTunes/iPhone Software Updates" \
     Library/Caches/com.microsoft.VSCode.ShipIt Library/Caches/notion-updater \
-    Library/Logs/DiagnosticReports/old.crash; do
+    Library/Logs/DiagnosticReports/old.crash .gradle/caches; do
     gone "$p"
 done
 for p in "Library/Developer/Xcode/iOS DeviceSupport" Library/Caches/Google/Chrome Library/Caches/Steam \
-    .npm/_npx/inuse .npm/_npx/fresh; do
+    .npm/_npx/inuse .npm/_npx/fresh "$OC_DOWNLOADER/old.part" "$OC_SESSION/CFNetworkDownload_old.tmp"; do
     kept "$p"
 done
 assert_protected
@@ -283,6 +397,8 @@ called "mise prune --tools --yes"
 [ "$docker_live" -eq 0 ] || called "docker --context fake image prune --all --force"
 not_called '^docker (image|buildx|builder)|builder prune' # pinned context, buildx only
 not_called 'volume|container|system prune'
+not_called 'tmutil|simctl runtime' # level-4 steps never run below level 4
+kept "$OC_SESSION/CFNetworkDownload_old.tmp"
 gone "Library/Developer/Xcode/iOS DeviceSupport"
 gone Library/Caches/Google/Chrome
 gone Library/Caches/Firefox
@@ -310,7 +426,8 @@ PGREP_HIDDEN=1 run_cleanup "$case" --level 3
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 for p in Library/Developer/Xcode/DerivedData "Library/Developer/Xcode/iOS DeviceSupport" \
     Library/Caches/Google/Chrome Library/Caches/Firefox Library/Caches/Steam \
-    Library/Caches/com.microsoft.VSCode.ShipIt .cargo/registry/cache .npm/_npx/oldidle; do
+    Library/Caches/com.microsoft.VSCode.ShipIt .cargo/registry/cache .npm/_npx/oldidle \
+    .gradle/caches/modules-2/file; do
     kept "$p"
 done
 gone Library/Caches/pip
@@ -389,15 +506,95 @@ run_cleanup "$case" --report
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 [ ! -s "$calls" ] || fail "[$case] report invoked tools:"$'\n'"$(cat "$calls")"
 for label in "uv cache" "Xcode device support" "Codex sessions" "Time Machine local snapshots" \
+    "Gradle caches" "Overcast partial downloads" "Overcast downloaded episodes" \
     "Largest in ~/Library/Caches"; do
     grep -qF "$label" <<<"$out" || fail "[$case] report is missing '$label'"
 done
 kept Library/Caches/pip
 assert_protected
 
+echo "==> a running Gradle daemon keeps the Gradle cache"
+case=gradle
+PGREP_CMDLINES="java -cp gradle-daemon-main.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10" \
+    run_cleanup "$case" --level 2
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+kept .gradle/caches/modules-2/file
+gone Library/Caches/pip
+
+echo "==> level 4 without a terminal refuses before cleaning anything"
+case=l4notty
+DOCKER_SOCK="$live_sock" run_cleanup "$case" --level 4
+[ "$rc" -eq 2 ] || fail "[$case] expected exit 2, got $rc"$'\n'"$out"
+grep -q 'stdin is not a terminal' <<<"$out" || fail "[$case] refusal not explained"
+[ ! -s "$calls" ] || fail "[$case] ran tools before refusing:"$'\n'"$(cat "$calls")"
+kept Library/Caches/pip
+kept "$OC_SESSION/CFNetworkDownload_old.tmp"
+
+echo "==> level 4 --yes: every listed item goes, the never-list stays"
+case=l4yes
+DOCKER_SOCK="$live_sock" run_cleanup "$case" --level 4 --yes
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+called "tmutil deletelocalsnapshots 2026-11-30-120000"
+called "tmutil deletelocalsnapshots 2026-12-01-000000"
+called "xcrun simctl runtime delete --notUsedSinceDays 90"
+[ "$docker_live" -eq 0 ] || called "docker --context fake container rm c0ffee01"
+not_called 'os\.update|deletelocalsnapshots /|thinlocalsnapshots|sudo'
+not_called 'volume|system prune|container prune|rm (-f|-v|--force|--volumes)|WARNING'
+gone "$OC_DOWNLOADER/old.part"
+gone "$OC_SESSION/CFNetworkDownload_old.tmp"
+grep -q -- '--yes: proceeding' <<<"$out" || fail "[$case] --yes not reported"
+grep -q 'caveat: ' <<<"$out" || fail "[$case] no caveat printed"
+assert_protected
+
+echo "==> level 4 dry run needs no terminal, lists candidates and changes nothing"
+case=l4dry
+DOCKER_SOCK="$live_sock" run_cleanup "$case" --level 4 --dry-run
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+[ ! -s "$calls" ] || fail "[$case] dry run invoked tools:"$'\n'"$(cat "$calls")"
+for text in 'would run: tmutil deletelocalsnapshots 2026-12-01-000000' \
+    'Would delete: iOS 17.0' 'would delete 1 file(s) older than 7 days' 'dry run: would ask'; do
+    grep -qF "$text" <<<"$out" || fail "[$case] dry run did not show: $text"$'\n'"$out"
+done
+[ "$docker_live" -eq 0 ] || grep -qF 'old-devcontainer' <<<"$out" ||
+    fail "[$case] stopped containers not listed"
+kept "$OC_SESSION/CFNetworkDownload_old.tmp"
+assert_protected
+
+echo "==> level 4 --yes keeps Overcast's partials while Overcast runs"
+case=l4overcast
+PGREP_RUNNING=Overcast run_cleanup "$case" --level 4 --yes
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+kept "$OC_SESSION/CFNetworkDownload_old.tmp"
+kept "$OC_DOWNLOADER/old.part"
+
+echo "==> level 4: no unused simulator runtime is nothing to do, not a failure"
+case=l4noruntime
+SIM_RUNTIMES=none run_cleanup "$case" --level 4 --yes
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+not_called 'simctl runtime delete'
+grep -q 'no simulator runtime unused for 90 days' <<<"$out" || fail "[$case] empty preview not reported"
+
+if [ -n "$python" ] && "$python" -c 'import os, pty
+os.waitstatus_to_exitcode
+for f in pty.openpty(): os.close(f)' 2>/dev/null; then
+    echo "==> level 4 on a terminal: each step acts only on its own yes"
+    case=l4tty
+    DOCKER_SOCK="$live_sock" run_tty "$case" "Time Machine=y,Overcast=y,Docker=n,simulator=n" --level 4
+    [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+    called "tmutil deletelocalsnapshots 2026-12-01-000000"
+    not_called 'simctl runtime delete|container rm'
+    gone "$OC_SESSION/CFNetworkDownload_old.tmp"
+    grep -q 'skipped (answered no)' <<<"$out" || fail "[$case] a no was not honoured visibly"
+    [ "$(grep -c 'Proceed? \[y/N\]' <<<"$out")" -ge 3 ] || fail "[$case] expected a prompt per step"$'\n'"$out"
+    gone Library/Caches/pip # levels 1-3 still ran, without asking
+    assert_protected
+else
+    echo "    (no usable pseudo-terminal, e.g. inside a sandbox: terminal prompt case skipped)"
+fi
+
 echo "==> refusals: bad level, non-macOS, root"
 case=badlevel
-run_cleanup "$case" --level 4
+run_cleanup "$case" --level 5
 [ "$rc" -eq 2 ] || fail "[$case] expected exit 2, got $rc"
 case=linux
 FAKE_OS=Linux run_cleanup "$case" --level 3
