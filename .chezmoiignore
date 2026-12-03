@@ -56,6 +56,8 @@ Library/**
 # MacOS-only: Karabiner-Elements (keyboard remapping)
 .config/karabiner
 .config/karabiner/karabiner.json
+# macOS-only: disk cleanup script (macOS cache locations and tools)
+.local/bin/disk-cleanup.sh
 {{- end }}
 
 {{- if ne .chezmoi.os "linux" }}
