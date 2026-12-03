@@ -350,6 +350,25 @@ SETUP=link_logs_outside run_cleanup "$case" --level 2
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 [ -f "$tmp/external-logs/old.log" ] || fail "[$case] swept logs through a symlinked ~/Library/Logs"
 
+echo "==> an old log that cannot be deleted fails the step"
+case=stucklog
+lock_logs() {
+    mkdir -p "$home/Library/Logs/locked"
+    echo old >"$home/Library/Logs/locked/old.log"
+    old "$home/Library/Logs/locked/old.log"
+    chmod a-w "$home/Library/Logs/locked"
+}
+if [ "$(id -u)" -eq 0 ]; then
+    echo "    (running as root: permissions cannot block deletion; case skipped)"
+else
+    SETUP=lock_logs run_cleanup "$case" --level 2
+    chmod u+w "$home/Library/Logs/locked"
+    [ "$rc" -eq 1 ] || fail "[$case] expected exit 1, got $rc"$'\n'"$out"
+    grep -q 'could not be deleted' <<<"$out" || fail "[$case] stuck log not reported"
+    grep -q -- '- Log files older than' <<<"$out" || fail "[$case] log step missing from failure summary"
+    gone Library/Logs/DiagnosticReports/old.crash
+fi
+
 echo "==> no running Docker daemon: no docker command, never started"
 case=nodocker
 run_cleanup "$case" --level 3

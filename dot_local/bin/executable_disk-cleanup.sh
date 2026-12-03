@@ -260,8 +260,13 @@ remove_old_files() {
         return 0
     fi
     note "deleting $count file(s) older than $days days in $(tildify "$dir")"
-    if ! find "$dir" -type f -mtime +"$days" -delete 2>/dev/null; then
-        note "some files in $(tildify "$dir") could not be deleted"
+    find "$dir" -type f -mtime +"$days" -delete 2>/dev/null || true
+    # BSD find -delete can exit 0 after a refused unlink, so judge the result
+    # by what is left rather than by find's exit status.
+    count="$(find "$dir" -type f -mtime +"$days" 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$count" -gt 0 ]; then
+        note "$count file(s) in $(tildify "$dir") could not be deleted"
+        STEP_FAILED=1
     fi
     return 0
 }
