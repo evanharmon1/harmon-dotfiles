@@ -29,8 +29,9 @@ Levels are cumulative.
    `*-verify-tmp*` scratch directories in `~/.cache` older than 7 days.
 2. **Rebuildable caches.** Clears download and build caches outright, so the
    next install or build fetches or rebuilds what it needs. That covers the
-   whole Homebrew, uv, npm/npx, pnpm metadata, pip, virtualenv, conda, mise and
-   Go build caches; Cargo crate archives and sources; all Docker build cache;
+   whole Homebrew, uv, npm/npx (except dirs in use), pnpm metadata, pip,
+   virtualenv, mise and Go build caches, and the conda index cache (never
+   packages, which envs may link to); Cargo crate archives and sources; all Docker build cache;
    and the macOS caches: Xcode DerivedData, Simulator caches, the Quick Look
    thumbnail cache, iOS/iPadOS firmware downloads, VS Code and Notion updater
    payloads, and `~/Library/Logs` files older than 30 days.
@@ -53,12 +54,13 @@ A step is skipped rather than forced in these cases:
 - Its tool is not installed.
 - No Docker daemon is already running. The script never starts OrbStack,
   Colima or Docker Desktop.
-- The app that owns the cache is running.
+- The app that owns the cache is running (for Xcode caches, `xcodebuild` too).
 - The process list is not visible, for example inside an agent sandbox. The
   script then treats every app as running.
 
-Removal is confined to paths at least two levels below `$HOME`, and symlinks
-are never followed. The script refuses to run as root or on a system other
+Removal is confined to paths at least two levels below `$HOME`, symlinks are
+never followed, and a path whose parent resolves outside `$HOME` is skipped.
+Every Docker call names the context it checked, and that context's own builder. The script refuses to run as root or on a system other
 than macOS.
 
 `task test:disk-cleanup`, part of `task verify`, exercises each level, dry run,

@@ -44,14 +44,18 @@ exit 0
 EOF
 done
 
+# The context is "fake"; mutations are logged with their full arguments so the
+# tests can require every one to name it.
 cat >"$bin/docker" <<'EOF'
 #!/usr/bin/env bash
+all="$*"
+[ "${1:-}" = --context ] && shift 2
 case "$1 ${2:-}" in
 "context inspect") printf 'unix://%s\n' "$DOCKER_SOCK"; exit 0 ;;
 "context show") echo fake; exit 0 ;;
 "info "*) exit 0 ;;
 esac
-printf 'docker %s\n' "$*" >>"$CALLS"
+printf 'docker %s\n' "$all" >>"$CALLS"
 exit 0
 EOF
 
@@ -166,6 +170,7 @@ run_cleanup() {
     local name="$1"
     shift
     make_home "$name"
+    "${SETUP:-true}"
     rc=0
     out="$(env -i HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" CALLS="$calls" \
         DOCKER_SOCK="${DOCKER_SOCK:-$tmp/no.sock}" PGREP_RUNNING="${PGREP_RUNNING:-}" \
@@ -223,8 +228,8 @@ called "mise cache prune"
 called "conda clean --tarballs --logfiles --yes"
 called "xcrun simctl delete unavailable"
 if [ "$docker_live" -eq 1 ]; then
-    called "docker image prune --force"
-    called "docker builder prune --force --filter until=720h"
+    called "docker --context fake image prune --force"
+    called "docker --context fake builder prune --builder fake --force --filter until=720h"
 fi
 not_called '--all|--prune=all|uv cache clean|clean --force|autoremove|modcache|qlmanage|go clean'
 gone .cache/devkit-verify-tmp-l1
@@ -243,11 +248,11 @@ DOCKER_SOCK="$live_sock" PGREP_CMDLINES="node $tmp/home.level2/.npm/_npx/inuse/n
 called "brew cleanup --prune=all NO_AUTOREMOVE=1"
 called "uv cache clean"
 called "npm cache clean --force"
-called "conda clean --all --yes"
+called "conda clean --index-cache --tarballs --tempfiles --logfiles --yes"
 called "go clean -cache"
 called "qlmanage -r cache"
-[ "$docker_live" -eq 0 ] || called "docker builder prune --all --force"
-not_called 'image prune --all|autoremove|modcache|mise prune'
+[ "$docker_live" -eq 0 ] || called "docker --context fake builder prune --builder fake --all --force"
+not_called 'image prune --all|autoremove|modcache|mise prune|conda clean --all|--packages'
 for p in Library/Caches/pip Library/Caches/pnpm Library/Caches/node-gyp Library/Caches/puccinialin \
     .npm/_npx/oldidle .cargo/registry/cache .cargo/registry/src .cargo/git/checkouts \
     Library/Developer/Xcode/DerivedData Library/Caches/com.apple.dt.Xcode \
@@ -269,7 +274,8 @@ DOCKER_SOCK="$live_sock" PGREP_RUNNING="Arc,steam_osx" run_cleanup "$case" -3
 called "go clean -modcache"
 called "brew autoremove NO_AUTOREMOVE=unset"
 called "mise prune --tools --yes"
-[ "$docker_live" -eq 0 ] || called "docker image prune --all --force"
+[ "$docker_live" -eq 0 ] || called "docker --context fake image prune --all --force"
+not_called '^docker (image|builder)' # every mutation names the checked context
 not_called 'volume|container|system prune'
 gone "Library/Developer/Xcode/iOS DeviceSupport"
 gone Library/Caches/Google/Chrome
@@ -304,12 +310,34 @@ done
 gone Library/Caches/pip
 assert_protected
 
+echo "==> a running xcodebuild protects DerivedData like the Xcode app does"
+case=xcodebuild
+PGREP_RUNNING="xcodebuild" run_cleanup "$case" --level 3
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+kept Library/Developer/Xcode/DerivedData/App
+kept "Library/Developer/Xcode/iOS DeviceSupport/18.0"
+gone Library/Caches/pip
+
+echo "==> a symlinked parent never carries a removal outside \$HOME"
+case=symparent
+link_cargo_outside() {
+    mkdir -p "$tmp/external-cargo/registry/src" "$tmp/external-cargo/git/checkouts"
+    echo precious >"$tmp/external-cargo/registry/src/keep"
+    rm -rf "$home/.cargo"
+    ln -s "$tmp/external-cargo" "$home/.cargo"
+}
+SETUP=link_cargo_outside run_cleanup "$case" --level 2
+[ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
+[ -f "$tmp/external-cargo/registry/src/keep" ] || fail "[$case] deleted through a symlinked ~/.cargo"
+grep -q 'resolves outside' <<<"$out" || fail "[$case] did not report the refusal"
+gone Library/Caches/pip
+
 echo "==> no running Docker daemon: no docker command, never started"
 case=nodocker
 run_cleanup "$case" --level 3
 [ "$rc" -eq 0 ] || fail "[$case] exit $rc"$'\n'"$out"
 not_called '^docker'
-grep -q 'skipped: no running Docker daemon' <<<"$out" || fail "[$case] did not report the skip"
+grep -q 'skipped: no running local Docker daemon' <<<"$out" || fail "[$case] did not report the skip"
 
 echo "==> a failing step is reported, later steps still run, exit is 1"
 case=failing

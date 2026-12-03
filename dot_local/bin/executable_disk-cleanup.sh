@@ -103,6 +103,7 @@ fi
 # Run every tool from $HOME so none of them picks up a project's local config
 # (a pnpm/yarn/npm/uv workspace) from the caller's working directory.
 cd "$HOME"
+PHYS_HOME="$(pwd -P)"
 
 # brew cleanup must not uninstall anything below level 3 (newer Homebrew runs
 # autoremove as part of cleanup), and must not update itself first.
@@ -187,7 +188,7 @@ run() {
 # Remove one cache path. Refuses anything not at least two levels below $HOME,
 # anything with . or .. components, and symlinks (never followed).
 remove_path() {
-    local path="$1" rel kb
+    local path="$1" rel kb parent
     case "$path" in
     "$HOME"/?*) ;;
     *)
@@ -217,6 +218,16 @@ remove_path() {
         return 0
     fi
     [ -e "$path" ] || return 0
+    # A symlinked ancestor (e.g. ~/.cargo -> elsewhere) must not carry the
+    # removal outside $HOME: the parent's physical path must stay inside it.
+    parent="$(cd -P -- "${path%/*}" 2>/dev/null && pwd -P)" || parent=""
+    case "$parent/" in
+    "$PHYS_HOME"/?*/) ;;
+    *)
+        note "skipped: $(tildify "$path") resolves outside \$HOME (symlinked parent)"
+        return 0
+        ;;
+    esac
     kb="$(size_kb "$path")"
     if [ "$DRY_RUN" -eq 1 ]; then
         note "would remove $(tildify "$path") ($(human_kb "$kb"))"
@@ -280,17 +291,25 @@ guard_app() {
 
 # A Docker daemon is "ready" only if the current context's socket already
 # exists and answers: OrbStack, Colima and Docker Desktop are never started.
+# The context is captured once and every Docker call names it (and its own
+# builder), so neither a context switch mid-run nor BUILDX_BUILDER / `docker
+# buildx use` can point a prune at another (possibly remote) daemon.
 DOCKER_STATE=""
+DOCKER_CTX=""
 docker_ready() {
     local host sock
     if [ -z "$DOCKER_STATE" ]; then
         DOCKER_STATE="down"
         if command -v docker >/dev/null 2>&1; then
-            host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+            DOCKER_CTX="$(docker context show 2>/dev/null || true)"
+            host=""
+            if [ -n "$DOCKER_CTX" ]; then
+                host="$(docker context inspect "$DOCKER_CTX" --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+            fi
             case "$host" in
             unix://*)
                 sock="${host#unix://}"
-                if [ -S "$sock" ] && with_timeout 20 docker info >/dev/null 2>&1; then
+                if [ -S "$sock" ] && with_timeout 20 docker --context "$DOCKER_CTX" info >/dev/null 2>&1; then
                     DOCKER_STATE="up"
                 fi
                 ;;
@@ -299,7 +318,7 @@ docker_ready() {
     fi
     [ "$DOCKER_STATE" = "up" ] && return 0
     if command -v docker >/dev/null 2>&1; then
-        note "skipped: no running Docker daemon for context '$(docker context show 2>/dev/null || echo unknown)'"
+        note "skipped: no running local Docker daemon for context '${DOCKER_CTX:-unknown}'"
     else
         note "skipped: docker is not installed"
     fi
@@ -359,8 +378,8 @@ l1_conda() {
 
 l1_docker() {
     docker_ready || return 0
-    run docker image prune --force
-    run docker builder prune --force --filter until=720h
+    run docker --context "$DOCKER_CTX" image prune --force
+    run docker --context "$DOCKER_CTX" builder prune --builder "$DOCKER_CTX" --force --filter until=720h
     return 0
 }
 
@@ -401,8 +420,10 @@ l2_mise() {
     have mise && run mise cache clear
     return 0
 }
+# Not --all: its --packages part can break envs symlinked into the package
+# cache, and the script promises never to touch conda envs.
 l2_conda() {
-    have conda && run conda clean --all --yes
+    have conda && run conda clean --index-cache --tarballs --tempfiles --logfiles --yes
     return 0
 }
 l2_go() {
@@ -461,12 +482,12 @@ l2_cargo() {
 
 l2_docker() {
     docker_ready || return 0
-    run docker builder prune --all --force
+    run docker --context "$DOCKER_CTX" builder prune --builder "$DOCKER_CTX" --all --force
     return 0
 }
 
 l2_xcode() {
-    guard_app "Xcode" Xcode || return 0
+    guard_app "Xcode or xcodebuild" Xcode xcodebuild || return 0
     remove_path "$XCODE/DerivedData"
     remove_path "$CACHES/com.apple.dt.Xcode"
     return 0
@@ -507,7 +528,7 @@ l2_logs() {
 
 l3_docker() {
     docker_ready || return 0
-    run docker image prune --all --force
+    run docker --context "$DOCKER_CTX" image prune --all --force
     return 0
 }
 
@@ -526,7 +547,7 @@ l3_mise() {
 
 l3_device_support() {
     local dir found=0
-    guard_app "Xcode" Xcode || return 0
+    guard_app "Xcode or xcodebuild" Xcode xcodebuild || return 0
     for dir in "$XCODE"/*DeviceSupport; do
         [ -d "$dir" ] || continue
         found=1
@@ -606,7 +627,7 @@ report() {
     row "L2" "pnpm metadata cache" "$CACHES/pnpm"
     row "L1 verify · L2 all" "npm cache" "$HOME/.npm"
     row "L2" "pip + virtualenv caches" "$CACHES/pip" "$CACHES/virtualenv"
-    row "L1 tarballs · L2 all" "conda package cache" "$BREW_PREFIX/anaconda3/pkgs" \
+    row "L1-L2 tarballs/index" "conda package cache" "$BREW_PREFIX/anaconda3/pkgs" \
         "$BREW_PREFIX/Caskroom/miniconda/base/pkgs" "$HOME/miniconda3/pkgs" \
         "$HOME/anaconda3/pkgs" "$HOME/.conda/pkgs"
     row "L2" "Go build cache" "$CACHES/go-build"
@@ -622,8 +643,8 @@ report() {
     row "report" "Colima / Lima VMs" "$HOME/.colima" "$HOME/.lima"
     row "report" "Podman machines + storage" "$HOME/.local/share/containers"
     if command -v docker >/dev/null 2>&1 && DOCKER_STATE="" && docker_ready >/dev/null; then
-        printf '  docker system df (context %s):\n' "$(docker context show 2>/dev/null || echo unknown)"
-        (with_timeout 30 docker system df 2>/dev/null || true) | sed 's/^/    /'
+        printf '  docker system df (context %s):\n' "$DOCKER_CTX"
+        (with_timeout 30 docker --context "$DOCKER_CTX" system df 2>/dev/null || true) | sed 's/^/    /'
     else
         printf '  (no running Docker daemon — image/volume breakdown unavailable)\n'
     fi
@@ -705,7 +726,7 @@ step 2 "uv: entire cache" l2_uv
 step 2 "Node: npm/npx, pnpm metadata, node-gyp and TypeScript caches" l2_node
 step 2 "Python: pip, virtualenv and puccinialin caches" l2_python
 step 2 "mise: entire cache" l2_mise
-step 2 "conda: all unused packages and index cache" l2_conda
+step 2 "conda: index cache and temp files (never packages)" l2_conda
 step 2 "Go: build cache" l2_go
 step 2 "Cargo: crate archives, extracted sources, git checkouts" l2_cargo
 step 2 "Docker: all build cache" l2_docker
