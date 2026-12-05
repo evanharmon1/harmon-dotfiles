@@ -10,7 +10,14 @@ rule applies, ask first.
    main, no API-driven merge — in any repo, even when CI is green and the
    ruleset would allow it, even when the task plan includes post-merge steps.
    Open the PR and shepherd it — checks green with reviews unpolled is not the
-   stopping point — then report and stop; merging is always a human decision.
+   stopping point — then report and stop; merging into main is always a human
+   decision. One standing exemption: an orchestrator may merge a pull request
+   into a `batch/**` branch without asking, only through the dev flow's merge
+   broker and only when it accepts (it refuses unless a recorded handoff check
+   passed for that exact base and head, and unless it runs as a dedicated bot
+   identity that the server rejects on main). The exemption never applies
+   under a person's login, the maintainer's included. A refusal, any other
+   merge path, or any other base still asks.
    (Backstop: `permissions.ask` rules in `~/.claude/settings.json` for
    `gh pr merge`, pushes to main and force-pushes, plus the
    `git-merge-guard.py` PreToolUse hook, which asks before any
