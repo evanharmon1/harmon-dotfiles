@@ -21,7 +21,7 @@ if [ "${CI:-}" = "true" ] && ! command -v chezmoi >/dev/null 2>&1; then
     fail "chezmoi is not installed in CI, so the modify-template behaviour checks cannot run"
 fi
 
-test_tmp="$(mktemp -d)"
+test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/harmon-dotfiles-ai-config.XXXXXX")"
 trap 'rm -rf "$test_tmp"' EXIT
 mkdir -p "$test_tmp/home" "$test_tmp/config" "$test_tmp/data" \
     "$test_tmp/cache" "$test_tmp/state" "$test_tmp/config/opencode"

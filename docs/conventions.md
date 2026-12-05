@@ -44,6 +44,10 @@ it points here.
   tracked, never recreated — so that path needs the remotes reachable: an
   offline run fails closed with the fix in the message, and an explicit
   `--base <ref>` skips the remote lookup entirely.
+  A **new** branch is created without an upstream (`--no-track`), even when
+  its `--base` is a remote-tracking ref such as `origin/main`: inheriting that
+  ref would make a bare `git push` from the lane read as a push to the default
+  branch. The first push names the branch's own upstream (`git push -u`).
   `--branch` and `--no-install` cover the rest.
   One entrypoint means a second agent session, a terminal multiplexer, or a
   human all get the same tree instead of each rediscovering the setup.
@@ -188,6 +192,20 @@ exact accepted grammar and limits.
   rules are off.
 - **Shell:** must pass `shellcheck --severity=error` and `shfmt -d`, and stay
   portable to macOS bash 3.2 (no `mapfile`, no `grep -P`).
+- **Bounded commands:** `timeout -k` on a command read through `$(...)` or a
+  pipe does not bound the call. The read lasts until every process holding the
+  pipe exits, and uutils `timeout` (Ubuntu 26.04, so `ubuntu-latest` since
+  2026-11-08) sends its KILL to the direct child only, leaving a surviving
+  descendant holding it. Capture into a file and read that back instead
+  (`bounded_run` in `scripts/lib/gh-rest.sh`).
+- **Test scratch dirs:** create them under an explicit parent —
+  `mktemp -d "${TMPDIR:-/tmp}/name.XXXXXX"`, then `pwd -P` where paths are
+  compared. A bare `mktemp -d` ignores `TMPDIR` on macOS and returns a
+  `/var/folders` path (`/var` is a symlink to `/private/var`), so such tests
+  pass on Ubuntu and fail on a Mac. `task test:mktemp-explicit` rejects a new
+  bare call in `scripts/test-*.sh`; mark one whose location truly does not
+  matter with `# mktemp: allow -- REASON`. Pre-existing calls are counted in
+  `scripts/mktemp-baseline.txt`, which can only shrink.
 
 ## CI / GitHub Actions
 

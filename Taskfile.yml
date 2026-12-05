@@ -99,6 +99,7 @@ tasks:
       - task: test:tasks
       - task: test:pnpm-install
       - task: test:grep-q-pipes
+      - task: test:mktemp-explicit
       - task: test:ci-results
       - task: test:ai-config
       - task: test:render-templates
@@ -116,6 +117,7 @@ tasks:
       - task: test:codex-review
       - task: test:remote-codex-policy
       - task: test:lint-hygiene
+      - task: test:review-guidelines
       - task: test:claude-workflow-result
       - task: test:release-title
       - task: test:claim-release-merged
@@ -136,6 +138,22 @@ tasks:
     desc: Fast local gate — all linters (and TypeScript checking when enabled), in parallel (set TASK_CONCURRENCY=1 for serial execution)
     deps:
       - lint
+      - guard:review-guidelines
+
+  guard:review-guidelines:
+    desc: Fail when reviewer copies drift from the canonical guidelines
+    cmds:
+      - ./scripts/render-review-guidelines.sh --check
+
+  render:review-guidelines:
+    desc: Refresh reviewer copies after editing docs/review-guidelines.md
+    cmds:
+      - ./scripts/render-review-guidelines.sh --write
+
+  test:review-guidelines:
+    desc: Prove hand edits fail the drift guard and re-render repairs them
+    cmds:
+      - ./scripts/test-review-guidelines.sh
 
   audit:agent-instructions:
     desc: Warn when AGENTS.md exceeds Codex's default 32 KiB discovery budget
@@ -405,6 +423,11 @@ tasks:
     desc: Reject printf/echo pipelines into early-exiting grep
     cmds:
       - ./scripts/test-grep-q-pipes.sh
+
+  test:mktemp-explicit:
+    desc: Reject a bare mktemp (no explicit parent) in test scripts — macOS ignores TMPDIR
+    cmds:
+      - ./scripts/test-mktemp-explicit.sh
 
   test:verify-ci-parity:
     desc: Fail if the Build workflow stops calling test:suite or verify stops running it
