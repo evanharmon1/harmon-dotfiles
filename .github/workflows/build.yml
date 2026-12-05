@@ -129,9 +129,7 @@ jobs:
     # default; set it to a JSON runner spec to override without a commit.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     env:
-      CI_EVENT_NAME: ${{ github.event_name }}
       CHANGES_RESULT: ${{ needs.changes.result }}
-      DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
       IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
     steps:
       # Never check out or run fork-controlled repository code on this path.
@@ -165,7 +163,6 @@ jobs:
         if: env.IS_FORK != 'true'
         env:
           EXPECTED_RESULT: success
-          DOCS_ONLY_JOBS: ""
           CHECK_RESULT: ${{ needs.check.result }}
           REPO_GUARDS_RESULT: ${{ needs.repo-guards.result }}
           SECURITY_RESULT: ${{ needs.security.result }}

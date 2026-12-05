@@ -1131,12 +1131,13 @@ release.
 The line's `tier` is the tier of its current version. The policy readers
 reason about tiers per line (which tiers a family can reach), so a version may
 carry its own `tier` only once it is retired, as history. This rule has a
-deliberate consequence for two families. Gemini's 3.7 and 3.6 Flash were its
-standard rung, and DeepSeek's V4 Flash was its economy rung. Both are now
-retired versions of a `flash` line whose current release sits on a different
-tier, so **Gemini no longer reaches `standard` and DeepSeek no longer reaches
-`economy`**. Per-version current tiers would need reader support. That is
-tracked in
+deliberate consequence when a line shifts tiers across releases. Gemini's 3.7
+and 3.6 Flash were its `standard` rung before `flash` moved to `economy` (with
+3.8 Flash), though Gemini now reaches `standard` again through `hydrogen`. By
+contrast, DeepSeek's V4 Flash was its economy rung and is now a retired version
+of a `flash` line whose current release sits on a different tier, so **DeepSeek
+no longer reaches `economy`**. Per-version current tiers would need reader
+support. That is tracked in
 [harmon-devkit#1268](https://github.com/evanharmon1/harmon-devkit/issues/1268).
 
 Each harness declares the reasoning `efforts` it accepts. The list is drawn
@@ -1200,10 +1201,10 @@ unverified for the models their wrappers resolve:
   supports model-defined `output_config.effort` names, but that does not add
   reasoning to this model; [LM Studio's Messages documentation](https://lmstudio.ai/docs/developer/anthropic-compat)
   establishes no effort levels for it. Keep `[]` for this configuration.
-- **`antigravity`**: Google's [models page](https://www.antigravity.google/docs/models/)
-  places the thinking choice in model selection (for example, a Flash Medium
-  or Pro High selection). Its [CLI reference](https://www.antigravity.google/docs/cli/reference/)
-  exposes `/model` but no separate effort setting, so keep `[]`.
+- **`antigravity`**: the Antigravity CLI (`agy`) exposes `low`, `medium`,
+  `high`, and `xhigh` (`max` is not offered). Only `hydrogen` accepts `xhigh`,
+  and the registry's flat harness list cannot express per-model exclusions, so
+  the harness declares all four and `agy` rejects `xhigh` for other models.
 - **`copilot-cli`**: GitHub's [CLI command reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
   documents `--effort` / `--reasoning-effort`: `low`, `medium`, `high`,
   `xhigh`, `max`, subject to the selected model.
@@ -1315,16 +1316,16 @@ provisions the vocabulary.
 
 | Family | Name | Model lines (current version) |
 | --- | --- | --- |
-| `claude` | Claude | `fable` 5.1, `opus` 5.5, `sonnet` 5.5, `haiku` 5.5 |
-| `gpt` | GPT | `astra` 6, `sol` 6.1 (retired 5.6), `terra` 6.1 (retired 5.6), `luna` 6 |
-| `mai` | MAI | `code-flash` 1.1, `thinking` 1 |
-| `qwen` | Qwen | `max` 3.8, `coder-plus` 3, `coder` 3, `flash` 3.8, `coder-next` 3, `coder-30b` 3 |
+| `claude` | Claude | `fable` 5.2 (retired 5.1), `opus` 5.5, `sonnet` 5.5, `haiku` 5.5 |
+| `gpt` | GPT | `astra` 6.2 (retired 6), `sol` 6.2 (retired 6.1, 5.6), `terra` 6.1 (retired 5.6), `luna` 6 |
+| `mai` | MAI | `code` 2, `thinking` 1, `code-flash` 2 (retired 1.1) |
+| `qwen` | Qwen | `max` 4 (retired 3.8), `coder-plus` 3, `coder` 3, `flash` 3.8, `coder-next` 3, `coder-30b` 3 |
 | `deepseek` | DeepSeek | `flash` 4.1 (retired 4), `pro` 4 |
 | `glm` | GLM | `glm` 5.3 (retired 5.2), `flash` 5.3 (retired 4.7) |
-| `kimi` | Kimi | `k` 3 |
-| `minimax` | MiniMax | `m` 3 |
-| `gemini` | Gemini | `pro` 3.1, `flash` 3.8 (retired 3.7, 3.6), `argon` 4, `flash-lite` 3.5 |
-| `mistral` | Mistral | `medium` 3.5, `small` 4, `devstral-small` 2 |
+| `kimi` | Kimi | `k-pro` 3.1, `k` 3 |
+| `minimax` | MiniMax | `m` 3, `flash` 3.1 |
+| `gemini` | Gemini | `carbon` 4, `neon` 4, `argon` 4, `pro` 3.1, `hydrogen` 4, `flash` 3.8 (retired 3.7, 3.6), `flash-lite` 3.5 |
+| `mistral` | Mistral | `large` 4, `medium` 3.5, `small` 4, `devstral-small` 2 |
 
 `Model selected by` values:
 
@@ -1335,7 +1336,7 @@ provisions the vocabulary.
 
 #### Harnesses
 
-Effort ladder: `minimal` < `low` < `medium` < `high` < `xhigh` < `max`.
+Effort ladder: `minimal` < `low` < `medium` < `high` < `xhigh` < `max` < `ultra`.
 
 | Harness | Product | Family | Foreman adapter | Model selected by | Efforts |
 | --- | --- | --- | --- | --- | --- |
@@ -1347,10 +1348,10 @@ Effort ladder: `minimal` < `low` < `medium` < `high` < `xhigh` < `max`.
 | `claude-code-minimax` | Claude Code provider wrapper | `minimax` | — | `provider-wrapper` | — |
 | `claude-code-qwen` | Claude Code provider wrapper | `qwen` | — | `provider-wrapper` | — |
 | `claude-code-qwen-local` | Claude Code provider wrapper | `qwen` | — | `provider-wrapper` | — |
-| `codex-cli` | OpenAI Codex CLI | `gpt` | `codex-cli` — production, not dispatchable, no label | `runner-config` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `codex-cli` | OpenAI Codex CLI | `gpt` | `codex-cli` — production, not dispatchable, no label | `runner-config` | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
 | `copilot-cli` | GitHub Copilot CLI | any (multi-provider; default `mai`) | — | `harness-runtime` | `low`, `medium`, `high`, `xhigh`, `max` |
 | `qwen-code` | Qwen Code CLI | `qwen` | — | `runner-config` | `low`, `medium`, `high`, `xhigh`, `max` |
-| `antigravity` | Google Antigravity | `gemini` | — | `harness-runtime` | — |
+| `antigravity` | Google Antigravity | `gemini` | — | `harness-runtime` | `low`, `medium`, `high`, `xhigh` |
 | `opencode` | OpenCode | any (multi-provider) | — | `harness-runtime` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `pi` | Pi | any (multi-provider) | — | `harness-runtime` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `oh-my-pi` | Oh My Pi | any (multi-provider) | — | `harness-runtime` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |

@@ -18,7 +18,7 @@ fail() {
     exit 1
 }
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/harmon-dotfiles-claude-config.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # BSD (macOS) and GNU (CI) stat spell the octal-mode query differently. GNU
