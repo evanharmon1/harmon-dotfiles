@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are cut manually with `task release:patch|minor|major` (never
 automatically on merge).
 
+## [0.21.0](https://github.com/evanharmon1/harmon-dotfiles/compare/v0.20.2...v0.21.0) (2026-12-05)
+
+
+### Features
+
+* **cleanup:** add interactive disk-cleanup level 4 and the Gradle cache ([#183](https://github.com/evanharmon1/harmon-dotfiles/issues/183)) ([89eedd4](https://github.com/evanharmon1/harmon-dotfiles/commit/89eedd4ce229e20e551c1b2d1db839576c2ef72e))
+* **cleanup:** tiered Mac disk cleanup script and clean:disk tasks ([#179](https://github.com/evanharmon1/harmon-dotfiles/issues/179)) ([c9e94fb](https://github.com/evanharmon1/harmon-dotfiles/commit/c9e94fbe507bf7c85041673389484620aec62db2))
+* **config:** run the local Codex profile at high reasoning effort ([f2e65c4](https://github.com/evanharmon1/harmon-dotfiles/commit/f2e65c457472779650e3c3c5dca9a4c187af74df))
+* **config:** use gpt-6.2-sol for the local Codex profile and put cargo on PATH ([b894bb8](https://github.com/evanharmon1/harmon-dotfiles/commit/b894bb860d05f7b5e6912086a320082d1d2b4090))
+
+
+### Bug Fixes
+
+* **template:** apply harmon-init v5.22.4 ([#185](https://github.com/evanharmon1/harmon-dotfiles/issues/185)) ([08d967c](https://github.com/evanharmon1/harmon-dotfiles/commit/08d967c9cb223f738f591499b48f1cea6695c76e)), closes [#184](https://github.com/evanharmon1/harmon-dotfiles/issues/184)
+
 ## [0.20.2](https://github.com/evanharmon1/harmon-dotfiles/compare/v0.20.1...v0.20.2) (2026-11-22)
 
 
