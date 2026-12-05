@@ -27,7 +27,7 @@
   managed key.
 */ -}}
 {{- $managed := fromToml `
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 project_doc_max_bytes = 65536
 sandbox_mode = "workspace-write"
