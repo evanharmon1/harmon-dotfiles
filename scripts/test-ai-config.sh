@@ -105,8 +105,8 @@ done
 
 [ "$(yq '.model' "$profile")" = "gpt-6.2-sol" ] ||
     fail "local Codex profile must use gpt-6.2-sol"
-[ "$(yq '.model_reasoning_effort' "$profile")" = "medium" ] ||
-    fail "local Codex profile must use medium reasoning"
+[ "$(yq '.model_reasoning_effort' "$profile")" = "high" ] ||
+    fail "local Codex profile must use high reasoning"
 [ "$(yq '.sandbox_mode' "$profile")" = "workspace-write" ] ||
     fail "local Codex profile must enable the workspace sandbox"
 [ "$(yq '.approval_policy' "$profile")" = "on-request" ] ||
