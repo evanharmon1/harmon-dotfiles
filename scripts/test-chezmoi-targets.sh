@@ -22,7 +22,7 @@ if ! command -v chezmoi >/dev/null 2>&1; then
     exit 0
 fi
 
-test_tmp="$(mktemp -d)"
+test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/harmon-dotfiles-chezmoi-targets.XXXXXX")"
 trap 'rm -rf "$test_tmp"' EXIT
 mkdir -p "$test_tmp/home"
 : >"$test_tmp/chezmoi.toml"

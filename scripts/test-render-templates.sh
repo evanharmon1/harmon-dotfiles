@@ -29,7 +29,7 @@ if ! command -v chezmoi >/dev/null 2>&1; then
     echo "SKIP: chezmoi is not installed; render cases skipped"
 fi
 
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/harmon-dotfiles-render-templates.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 # fresh_copy <name>: a git work tree holding the current (including
