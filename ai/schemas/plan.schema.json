@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/evanharmon1/harmon-devkit/ai/schemas/plan.schema.json",
   "title": "Dev flow v2 dispatch plan",
-  "$comment": "Orchestrator-authored durable slate plan. Every digest-chained revision carries one complete plan snapshot; ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs enforces the chain, dispatcher cap, graph references, wave/lane projection, ownership, and complete pairwise overlap set for every revision.",
+  "$comment": "Orchestrator-authored durable slate plan. Every digest-chained revision carries one complete plan snapshot; ai/skills/universal/dev-flow-support/assets/validate-result-schemas.mjs enforces the chain, dispatcher cap, graph references, wave/lane projection, batch membership and lane bases, ownership, and complete pairwise overlap set for every revision. Batches, lane bases and wave-less plans (dev flow v3, specs/dev-flow-v3.md § Landing) are optional additions: a plan written before them still validates.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "slate_id", "revisions"],
@@ -20,10 +20,7 @@
           "seq": { "type": "integer", "minimum": 0 },
           "prev_digest": { "type": "string", "pattern": "^(genesis|[0-9a-f]{64})$" },
           "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "at": {
-            "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-          },
+          "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },
           "reason": { "type": "string", "minLength": 1 },
           "plan": { "$ref": "#/$defs/planContent" }
         }
@@ -34,7 +31,7 @@
     "planContent": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["base_sha", "policy", "dispatcher", "issues", "overlaps", "waves", "lanes"],
+      "required": ["base_sha", "policy", "dispatcher", "issues", "overlaps", "lanes"],
       "properties": {
         "repo": { "$ref": "#/$defs/repository" },
         "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
@@ -42,8 +39,7 @@
           "description": "Exactly one base for every foreign repository with issues, including done issues; initialized on first entry and updated only by base-move.",
           "type": "array",
           "items": {
-            "type": "object",
-            "additionalProperties": false,
+            "type": "object", "additionalProperties": false,
             "required": ["repo", "base_sha"],
             "properties": {
               "repo": { "$ref": "#/$defs/repository" },
@@ -89,11 +85,7 @@
               "title": { "type": "string", "minLength": 1 },
               "url": { "type": "string", "minLength": 1 },
               "verdict": { "enum": ["valid", "partial", "handed-off", "done"] },
-              "pr": {
-                "type": "integer",
-                "minimum": 1,
-                "$comment": "Durable handoff PR binding, including while waiting outside merge_queue."
-              },
+              "pr": { "type": "integer", "minimum": 1, "$comment": "Durable handoff PR binding, including while waiting outside merge_queue." },
               "candidate_files": { "type": "array", "items": { "$ref": "#/$defs/canonicalPath" } },
               "blocked_by": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
             },
@@ -129,11 +121,7 @@
               "repo": { "$ref": "#/$defs/repository" },
               "issue_a": { "type": "integer", "minimum": 1 },
               "issue_b": { "type": "integer", "minimum": 1 },
-              "paths": {
-                "type": "array",
-                "minItems": 1,
-                "items": { "$ref": "#/$defs/canonicalPath" }
-              },
+              "paths": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/canonicalPath" } },
               "resolution": { "enum": ["serialize", "split"] },
               "merge_dependency": {
                 "type": "object",
@@ -147,7 +135,31 @@
             }
           }
         },
+        "batches": {
+          "description": "Short-lived batch branches that collect finished issues and reach the default branch as one PR. Optional; a plan without batches lands every lane directly. The ready-set inputs are each issue's blocked_by and candidate_files.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["branch", "state", "start_sha", "governing_sha", "issues"],
+            "properties": {
+              "repo": { "$ref": "#/$defs/repository" },
+              "branch": { "$ref": "#/$defs/batchBranch" },
+              "state": { "enum": ["filling", "sealed", "landed", "retired"] },
+              "start_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The commit the batch branch was created from." },
+              "governing_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$", "description": "The default-branch commit every governing input of this batch's changes is read from; inherited when the batch starts from another batch." },
+              "issues": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Member issue numbers in the batch's repository." }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "state": { "enum": ["sealed", "landed"] } } },
+                "then": { "properties": { "issues": { "minItems": 1 } } }
+              }
+            ]
+          }
+        },
         "waves": {
+          "description": "Numbered preference waves. Optional: a plan without waves dispatches from the ready set, and its lanes carry no wave.",
           "type": "array",
           "items": {
             "type": "object",
@@ -155,15 +167,8 @@
             "required": ["number", "issues"],
             "properties": {
               "number": { "type": "integer", "minimum": 1 },
-              "released": {
-                "const": true,
-                "$comment": "Explicit preference-wave release. Wave 1 is implicitly eligible for legacy plans; later released waves require all earlier issues done or handed-off with bound PRs and their own merge prerequisites done. Dispatch still checks live ceilings."
-              },
-              "issues": {
-                "type": "array",
-                "minItems": 1,
-                "items": { "$ref": "#/$defs/issueReference" }
-              }
+              "released": { "const": true, "$comment": "Explicit preference-wave release. Wave 1 is implicitly eligible for legacy plans; later released waves require all earlier issues done or handed-off with bound PRs and their own merge prerequisites done. Dispatch still checks live ceilings." },
+              "issues": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/issueReference" } }
             }
           }
         },
@@ -173,7 +178,11 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["lane", "policy", "state"],
+            "required": [
+              "lane",
+              "policy",
+              "state"
+            ],
             "properties": {
               "lane": {
                 "$ref": "#/$defs/planContent/properties/lanes/items"
@@ -182,7 +191,11 @@
                 "$ref": "#/$defs/resolvedPolicy"
               },
               "state": {
-                "enum": ["idle", "pending", "working"]
+                "enum": [
+                  "idle",
+                  "pending",
+                  "working"
+                ]
               }
             }
           }
@@ -192,13 +205,33 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["lane", "issue", "wave", "branch", "run_id", "fence", "expansions"],
+            "required": ["lane", "issue", "branch", "run_id", "fence", "expansions"],
             "properties": {
               "repo": { "$ref": "#/$defs/repository" },
               "lane": { "type": "string", "minLength": 1 },
               "base_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
               "issue": { "type": "integer", "minimum": 1 },
-              "wave": { "type": "integer", "minimum": 1 },
+              "wave": { "type": "integer", "minimum": 1, "$comment": "Required exactly when the plan declares waves." },
+              "base": {
+                "description": "The branch this lane starts from and opens its PR into: the default branch, or a batch this plan declares in the lane's repository, named by its branch. Absent means the default branch. Several lanes may share one batch base.",
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind"],
+                    "properties": { "kind": { "const": "default" } }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "branch"],
+                    "properties": {
+                      "kind": { "const": "batch" },
+                      "branch": { "$ref": "#/$defs/batchBranch" }
+                    }
+                  }
+                ]
+              },
               "branch": { "type": "string", "minLength": 1 },
               "run_id": { "type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9._-]+$" },
               "fence": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/fenceItem" } },
@@ -210,10 +243,7 @@
                   "required": ["path", "at", "reason"],
                   "properties": {
                     "path": { "$ref": "#/$defs/canonicalPath" },
-                    "at": {
-                      "type": "string",
-                      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-                    },
+                    "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },
                     "reason": { "type": "string", "minLength": 1 }
                   }
                 }
@@ -224,6 +254,7 @@
       }
     },
     "repository": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },
+    "batchBranch": { "type": "string", "pattern": "^batch/(?!\\.)(?!.*\\.\\.)(?!.*/\\.)(?!.*\\.lock(/|$))(?!.*\\.$)[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$", "description": "A batch branch name, under batch/: the branch that collects a batch's finished issues and reaches the default branch as one PR. The name is a naming constraint only and grants no permission to merge into the branch. Git ref-format rules apply: no component starts with a dot or ends in .lock, no .., and no trailing dot." },
     "issueReference": {
       "description": "A conductor issue number or a repository-qualified foreign issue reference.",
       "oneOf": [
@@ -249,12 +280,7 @@
           "required": ["kind", "urls"],
           "properties": {
             "kind": { "const": "list" },
-            "urls": {
-              "type": "array",
-              "minItems": 1,
-              "uniqueItems": true,
-              "items": { "$ref": "#/$defs/issueUrl" }
-            }
+            "urls": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "$ref": "#/$defs/issueUrl" } }
           }
         },
         {
@@ -275,30 +301,14 @@
     "resolvedPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "rigor",
-        "rigor_source",
-        "caps",
-        "breadth",
-        "strategy",
-        "strategy_source",
-        "role_tiers",
-        "operator_pins"
-      ],
+      "required": ["rigor", "rigor_source", "caps", "breadth", "strategy", "strategy_source", "role_tiers", "operator_pins"],
       "properties": {
         "rigor": { "type": "string", "minLength": 1 },
         "rigor_source": { "type": "string", "minLength": 1 },
         "caps": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "challenge",
-            "review",
-            "integration",
-            "remediation",
-            "min_rounds",
-            "wall_clock_min"
-          ],
+          "required": ["challenge", "review", "integration", "remediation", "min_rounds", "wall_clock_min"],
           "properties": {
             "challenge": { "type": "integer", "minimum": 0 },
             "review": { "type": "integer", "minimum": 0 },
