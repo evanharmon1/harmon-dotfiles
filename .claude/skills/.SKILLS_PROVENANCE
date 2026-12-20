@@ -1,6 +1,6 @@
 # VENDORED from harmon-devkit — DO NOT EDIT the managed skills here.
 # source: https://github.com/evanharmon1/harmon-devkit.git
-# ref: v0.80.0 (1c606dd877af58ad4944cee810f13515b62dd3c6)
+# ref: v0.82.1 (00533ffee41305e454a3c318fb790958892b52ce)
 # path: ai/skills
 # categories: universal, matt-pocock
 # agents-dest: .claude/agents
