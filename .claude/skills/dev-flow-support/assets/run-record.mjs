@@ -16,11 +16,18 @@
 //                                --pre-cycle-verification-updated-at TS --pre-cycle-verification-digest sha256:HEX
 //                                [--pre-cycle-batch FILE]]
 //                               [--finder-state SLUG=CANONICAL_PATH]...
+//   run-record.mjs recover-remediation --slate ID --session ID --run-id ID --transition-index N
+//                                     --remediation-head SHA --remediation-findings ID,ID,... [--at TS]
 //   run-record.mjs authorize-cap --slate ID --session ID --run-id ID --stage challenge|review|integration --round N --actor ID --instruction TEXT [--at TS]
+//   run-record.mjs upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --actor ID --instruction TEXT [--at TS]
+//                                 --policy FILE (--merge-base-policy FILE|--merge-base-policy-absent) [--repo-root DIR] [--exit-engine FILE]
+//   run-record.mjs revoke-upward-override --slate ID --session ID --run-id ID --stage challenge|review --round N --grant-at TS --actor ID --instruction TEXT [--at TS]
 //   run-record.mjs intervention --slate ID --session ID --run-id ID --kind asked|other|prompt --note TEXT [--ruling FILE] [--at TS]
 //                               [--decision approved|denied --command TEXT [--answered-by orchestrator|human]]
 //   run-record.mjs integration-review-capture --slate ID --session ID --run-id ID --state FILE
 //                               --authority-kind reserve|attach|carry|settle [--parent-authority-digest SHA256] [--repo-dir DIR] [--at TS]
+//   run-record.mjs settle-retained-review --slate ID --session ID --run-id ID --reason TEXT
+//                               [--parent-authority-digest SHA256] [--at TS]
 //   run-record.mjs bind-pr      --slate ID --session ID --run-id ID --number N --url URL [--at TS]
 //   run-record.mjs promote [--check] --slate ID --session ID --run-id ID --head SHA --fingerprint TEXT --gate FILE [--exit TEXT] [--at TS]
 //   run-record.mjs takeover --slate ID --session ID --owner-token TOKEN --run-id ID --actor TEXT --reason TEXT --number N --url URL [--at TS]
@@ -78,13 +85,27 @@
 // record its verdict was computed from (harmon-devkit#958). They are required
 // for every transition that leaves `challenge` or `review` for a stage other
 // than `implement`, and checked whenever supplied. While the run.json mutex is
-// held the writer requires the run's active pointer to name this run at that
-// generation, the open last transition to be `--from-stage`, and the sha256 of
+// held the writer takes the active pointer's monitor lock (after the mutex, as
+// lane-init's activation does) and holds it through publication, so no
+// generation bump lands between the check and the rename (harmon-devkit#2437).
+// Under both it requires the run's active pointer to name this run at that
+// generation, the open last transition to be `--from-stage`, no outstanding
+// upward override of that stage, and the sha256 of
 // run.json's current bytes to equal `--record-digest` (the caller hashes the
 // file it read, e.g. `sha256sum run.json`). Any write since that read — a
-// concurrent advance, or an upward-override intervention — moves the digest
+// concurrent advance, or an upward override — moves the digest
 // and refuses before replacement. A retry of an advance that already landed
-// (same stage, `--exit` and `--at`, applied to exactly that record) is a no-op.
+// (same stage, `--exit` and an explicitly supplied `--at`, applied to exactly
+// that record) is a no-op; the same retry without `--at` is refused.
+//
+// `upward-override` records an attributable operator's upward override of a
+// converged challenge or review stage: one extra pass, bound to the stage and
+// to its next unadjudicated round within the recorded cap (above the cap,
+// `authorize-cap` is the authority), never before the stage's first
+// adjudicated round. It also appends a `kind: other` intervention. The
+// override is outstanding until adjudicated or explicitly withdrawn with
+// `revoke-upward-override --grant-at <grant.at>`. Withdrawal releases only
+// that hold on advancement. Any pass that arrives still owes adjudication.
 //
 // `--remediation-head`/`--remediation-findings` record an integration
 // remediation push on the transition that re-enters integration after it
@@ -100,11 +121,11 @@
 //
 // Exit codes: 0 written (or an idempotent no-op), 1 refused, 2 usage.
 // The state root is resolved from the current directory's
-// `git rev-parse --git-common-dir`, except `prune --repo-root DIR` uses DIR's
-// common directory.
+// `git rev-parse --git-common-dir`. For prune and upward-override,
+// `--repo-root DIR` selects DIR's common directory.
 
 import { createHash, randomBytes } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { validateCapAuthorizations } from './lib/cap-authorizations.mjs'
 import {
   existsSync,
@@ -116,6 +137,7 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
+  lstatSync,
   unlinkSync,
   writeFileSync,
   linkSync,
@@ -124,9 +146,31 @@ import { hostname, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validateResolvedPolicy } from './devflow-policy.mjs'
+import { RECOVERY_PREFIX, loadRunDir, recoveredRemediations, validatedIntegrationPasses } from './dev-flow-exit.mjs'
 import { classifyIntegrationFinders } from './lib/integration-finder-requirements.mjs'
 import { authenticateCheckerCycle, authenticateIntegratorReceipt, authenticatePreCycleRemediation, integratorReceiptObservationErrors } from './lib/integrator-receipt-auth.mjs'
-import { AUTHORITY_NOTE_PREFIX, assertRemediationReviewSettled, unreceiptedReviewReservations, releasedReviewReservation, authorityIdentity, authorityNote, consumedRequestTimes, retainedAuthorities, retainedCarryPredecessor, retainedCarryReplay, retainedCycleOrigin, retainedCycleOriginEntry, retainedRetryReservation, retainedReservation, sameAuthoritySnapshot, validateAuthority } from './lib/integrator-review-authority.mjs'
+import {
+  AUTHORITY_NOTE_PREFIX,
+  RETAINED_TERMINAL_SETTLEMENT,
+  assertRemediationReviewSettled,
+  authorityIdentity,
+  authorityNote,
+  consumedRequestTimes,
+  hasAdmittedReceiptForCycle,
+  isCleanTerminalCodexAttach,
+  matchingReservesForAttach,
+  releasedReviewReservation,
+  retainedAuthorities,
+  retainedCarryPredecessor,
+  retainedCarryReplay,
+  retainedCycleOrigin,
+  retainedCycleOriginEntry,
+  retainedReservation,
+  retainedRetryReservation,
+  sameAuthoritySnapshot,
+  unreceiptedReviewReservations,
+  validateAuthority,
+} from './lib/integrator-review-authority.mjs'
 
 import { projectRecordBestEffort } from './stage-labels.mjs'
 
@@ -290,6 +334,130 @@ export function withMutex(target, fn, { timeoutMs = 15000 } = {}) {
       if (readFileSync(lock, 'utf8') === stamp) unlinkSync(lock)
     } catch {
       // nothing to release
+    }
+  }
+}
+
+// The active pointer's lock (harmon-devkit#2437) is dev-flow-monitor.sh's own
+// `acquire_lock`, mirrored here so either language waits on, and breaks, the
+// other's: `<pointer>.lock` is linked from a claim file and stamped
+// `pid|host|uid|nonce|lstart`, where lstart is `LC_ALL=C TZ=UTC ps -o lstart=`
+// of the owner. An owner on another host or uid, or with a malformed stamp,
+// counts as live. Only PID reuse or ESRCH proves death. A failed ps alone
+// is inconclusive. Break after 20 consecutive dead observations under a
+// `<lock>.break` directory guard. test-run-record.sh pins both directions
+// against the monitor itself, so the two copies cannot drift silently.
+function processStart(pid) {
+  try {
+    return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    }).trim()
+  } catch {
+    return ''
+  }
+}
+
+function readPointerLockOwner(lock) {
+  try {
+    return readFileSync(lock, 'utf8').replace(/\n+$/, '')
+  } catch {
+    return ''
+  }
+}
+
+function pointerLockOwnerAlive(owner) {
+  const [pid, host, uid, , ...start] = owner.split('|')
+  if (host !== hostname() || uid !== String(process.getuid()) || !/^[0-9]+$/.test(pid ?? '') || start.join('|') === '') return true
+  const current = processStart(pid)
+  if (current !== '') return current === start.join('|')
+  try {
+    process.kill(Number(pid), 0)
+    return true
+  } catch (error) {
+    return error.code !== 'ESRCH'
+  }
+}
+
+function breakStalePointerLock(lock, expected) {
+  const guard = `${lock}.break`
+  try {
+    mkdirSync(guard)
+  } catch {
+    return
+  }
+  try {
+    const current = readPointerLockOwner(lock)
+    if (current !== expected || pointerLockOwnerAlive(current)) return
+    const dead = `${lock}.dead.${process.pid}.${randomBytes(4).toString('hex')}`
+    try {
+      renameSync(lock, dead)
+      unlinkSync(dead)
+    } catch {
+      // another contender moved it first
+    }
+  } finally {
+    try { rmdirSync(guard) } catch { /* already gone */ }
+  }
+}
+
+// Returns the release function; a lock still held after 600 polls refuses.
+export function acquirePointerLock(pointer) {
+  const lock = `${pointer}.lock`
+  const start = processStart(process.pid)
+  if (start === '') throw new Refusal('could not identify the pointer lock owner')
+  const owner = `${process.pid}|${hostname()}|${process.getuid()}|n${process.pid}.${randomBytes(6).toString('hex')}|${start}`
+  const claim = `${lock}.claim.${process.pid}.${randomBytes(4).toString('hex')}`
+  writeFileSync(claim, `${owner}\n`)
+  try {
+    let attempts = 0
+    let nonfile = 0
+    let deadOwner = ''
+    let deadObservations = 0
+    for (;;) {
+      try {
+        linkSync(claim, lock)
+        break
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      }
+      if (++attempts >= 600) throw new Refusal(`pointer state remains locked; inspect ${lock} before retrying`)
+      let regular
+      try {
+        regular = lstatSync(lock).isFile()
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        // Released between link and lookup. Count even this retry.
+        nonfile = 0
+      }
+      if (!regular) {
+        deadObservations = 0
+        if (regular === false && ++nonfile >= 3) throw new Refusal(`pointer lock is not a file: ${lock}`)
+        sleepMs(100)
+        continue
+      }
+      nonfile = 0
+      const observed = readPointerLockOwner(lock)
+      if (observed !== '' && !pointerLockOwnerAlive(observed)) {
+        deadObservations = observed === deadOwner ? deadObservations + 1 : 1
+        deadOwner = observed
+        if (deadObservations >= 20) {
+          breakStalePointerLock(lock, observed)
+          deadOwner = ''
+          deadObservations = 0
+          continue
+        }
+      } else {
+        deadOwner = ''
+        deadObservations = 0
+      }
+      sleepMs(100)
+    }
+  } finally {
+    try { unlinkSync(claim) } catch { /* already gone */ }
+  }
+  return () => {
+    if (readPointerLockOwner(lock) === owner) {
+      try { unlinkSync(lock) } catch { /* nothing to release */ }
     }
   }
 }
@@ -1065,9 +1233,60 @@ function serializedDigest(document) {
   return `sha256:${createHash('sha256').update(`${JSON.stringify(document, null, 2)}\n`).digest('hex')}`
 }
 
-function checkAdvanceBinding(record, args, { root, recordDigest }) {
+// An upward override (harmon-devkit#2437) authorizes one extra pass of a
+// confidence stage's round. Adjudication spends it, revocation withdraws it.
+export function outstandingOverrides(record, runDir, stage) {
+  const adjudicated = new Set(adjudicatedRounds(runDir, stage))
+  return (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && !entry.revocation && !adjudicated.has(entry.round))
+}
+
+// Only the governing engine's verification projection includes both the
+// adjudicated verdict and the round that earned it. Refresh its inputs under
+// the run mutex, without recursively taking the writer lock.
+function requireConvergedRound(record, runDir, args, round, policy) {
+  const { stage } = args
+  try {
+    const { head, repoRoot } = branchHead(runDir)
+    refuseGrafts(repoRoot)
+    SIDE_EFFECTS.ledger(record, args, { runDir })
+    const engine = args['exit-engine'] ? realpathSync(args['exit-engine']) : join(ASSET_DIR, 'dev-flow-exit.mjs')
+    const flags = ['--run', runDir, '--stage', stage, '--policy', resolve(args.policy), '--rigor', policy.rigor.level,
+      '--current-head', head, '--repo-root', repoRoot, '--history', join(runDir, `history.${stage}.json`),
+      '--heads', join(runDir, 'heads.json'), '--json', '--verification-only']
+    if (args['merge-base-policy']) flags.push('--merge-base-policy', resolve(args['merge-base-policy']))
+    else flags.push('--merge-base-policy-absent')
+    const result = spawnSync(process.execPath, [engine, ...flags], {
+      encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+    })
+    if (result.error) throw result.error
+    if (![0, 20].includes(result.status)) throw new Refusal(result.stderr.trim() || `exit engine failed (exit ${result.status})`)
+    const verdict = JSON.parse(result.stdout)
+    const rejected = verdict.diagnostics?.find((item) => item.level === 'reject')
+    if (rejected) throw new Refusal(rejected.reason)
+    const last = verdict.rounds?.at(-1)
+    if (last && (last.round !== round || last.reviewed_head !== head)) throw new Refusal(`expected round ${round} at the current head`)
+    if (verdict.stage !== stage || verdict.outcome !== 'converged' || verdict.action !== 'advance') {
+      throw new Refusal(`${verdict.outcome}/${verdict.reason}`)
+    }
+    const drift = ['challenge', 'review', 'integration', 'remediation', 'min_rounds'].filter((key) => verdict.resolved_rounds?.[key] !== policy.rounds[key])
+    if (drift.length) throw new Refusal(`retained policy rounds differ from the exit engine's resolved rounds (${drift.join(', ')})`)
+    if (!last || !verdict.rounds.every((r) => r.has_adjudication)) throw new Refusal('missing adjudication in the round history')
+    if (branchHead(runDir).head !== head) throw new Refusal('branch moved during verification')
+  } catch (error) {
+    throw new Refusal(`an upward override requires a converged ${stage} round ${round}: ${error.message}`)
+  }
+}
+
+function checkAdvanceBinding(record, args, { root, recordDigest, atExplicit, holdPointerLock }) {
   const transitions = record.stage_transitions
   const last = transitions.at(-1)
+  // No transition leaves a stage while an upward override of it is
+  // outstanding, bound or not: an unbound fix dispatch to implement would
+  // otherwise let the run walk on past the owed pass (harmon-devkit#2437).
+  const [override] = outstandingOverrides(record, join(root, 'runs', record.run_id), last.stage)
+  if (override) {
+    throw new Refusal(`an upward override of ${last.stage} round ${override.round} (${override.actor}) is outstanding; adjudicate the round or revoke the override before leaving ${last.stage}`)
+  }
   const supplied = ADVANCE_FLAGS.filter((name) => args[name] !== undefined)
   const required = ADVANCE_FROM.has(last.stage) && args.stage !== 'implement'
   if (supplied.length === 0 && !required) return false
@@ -1084,6 +1303,9 @@ function checkAdvanceBinding(record, args, { root, recordDigest }) {
   if (!existsSync(bindingFile)) throw new Refusal(`${bindingFile} is missing; a stage advance cannot prove the active generation`)
   const { branch } = readJson(bindingFile, 'run branch binding')
   if (typeof branch !== 'string' || branch === '') throw new Refusal(`${bindingFile} names no branch`)
+  // Hold the monitor's pointer lock from this check through publication
+  // (harmon-devkit#2437): a generation bump cannot land in between.
+  holdPointerLock(activePointerPath(root, branch))
   const pointer = readJson(activePointerPath(root, branch), 'active run pointer')
   if (pointer?.run_id !== record.run_id) {
     throw new Refusal(`branch ${branch} is active for run ${JSON.stringify(pointer?.run_id)}, not ${record.run_id}; a superseded run cannot advance`)
@@ -1093,17 +1315,22 @@ function checkAdvanceBinding(record, args, { root, recordDigest }) {
   }
 
   // A retry of this exact advance: undoing it must reproduce the bound record.
+  // Only an explicit --at identifies the retry; a defaulted one is the current
+  // second, which a concurrent advance can share (harmon-devkit#2437).
   const receipt = record.receipts?.at(-1)
   const previous = transitions.at(-2)
-  if (recordDigest !== expected && last.stage === args.stage && last.entered_at === args.at && last.exit === undefined &&
+  if (recordDigest !== expected && last.stage === args.stage && last.exit === undefined &&
       previous?.stage === args['from-stage'] && previous.exit === args.exit && args.exit !== undefined &&
-      receipt?.kind === 'transition' && receipt.stage === args.stage && receipt.entered_at === args.at &&
+      receipt?.kind === 'transition' && receipt.stage === args.stage && receipt.entered_at === last.entered_at &&
       Object.keys(last).length === 2 && Object.keys(receipt).length === 3) {
     const before = structuredClone(record)
     before.stage_transitions.pop()
     delete before.stage_transitions.at(-1).exit
     before.receipts.pop()
-    if (serializedDigest(before) === expected) return true
+    if (serializedDigest(before) === expected) {
+      if (!atExplicit) throw new Refusal(`this advance already landed at ${last.entered_at}; a retry adopts it only with the explicit --at it was written with`)
+      if (last.entered_at === args.at) return true
+    }
   }
 
   if (last.stage !== args['from-stage']) {
@@ -1124,6 +1351,18 @@ const MUTATORS = {
     if (checkAdvanceBinding(record, args, context)) return null
     guardTimestamp(record, args.at)
     const remediation = remediationRecord(record, stage, args)
+    if (!remediation && stage === 'integration' && record.stage_transitions.some((t) => t.stage === 'integration')) {
+      const runDir = join(context.root, 'runs', record.run_id)
+      const reviewed = terminalReviewHistory(record, runDir).flatMap((entry) => entry.cycles)
+        .filter((cycle) => cycle.carried || [0, 10].includes(cycle.exit_code)).at(-1)
+      // With review history the exit reader counts *every* bare return as
+      // unrecorded. An unchanged head cannot stand in for a new fix push.
+      if (reviewed) {
+        const { head } = branchHead(runDir)
+        const reason = head === reviewed.head ? 'head is unchanged since review' : `last reviewed head was ${reviewed.head}`
+        throw new Refusal(`integration re-entry at ${head} (${reason}): record the pushed head with --remediation-head and --remediation-findings`)
+      }
+    }
     const preCycle = preCycleRemediationRecord(record, stage, args, remediation, context)
     let afterValidate = null
     if (preCycle) {
@@ -1173,6 +1412,76 @@ const MUTATORS = {
     }
     return `cap authorization (${entry.stage} round ${entry.round})`
   },
+  'revoke-upward-override'(record, args, context) {
+    return MUTATORS['upward-override'](record, args, context, true)
+  },
+  'upward-override'(record, args, { root, atExplicit }, revoke = false) {
+    const stage = args.stage
+    if (!CONFIDENCE_STAGES.has(stage)) throw new UsageError('--stage must be challenge or review')
+    if (!/^[1-9][0-9]*$/.test(args.round ?? '')) throw new UsageError('--round must be a positive integer')
+    for (const name of ['actor', 'instruction']) {
+      if (typeof args[name] !== 'string' || !/\S/.test(args[name])) throw new UsageError(`--${name} is required`)
+    }
+    const round = Number(args.round)
+    const grants = (record.upward_overrides ?? []).filter((entry) => entry.stage === stage && entry.round === round)
+    if (revoke) {
+      if (!TIMESTAMP.test(args['grant-at'] ?? '')) throw new UsageError('--grant-at requires the original grant timestamp in UTC')
+      if (grants.some((entry) => entry.at === args['grant-at'] && entry.revocation)) return null
+    }
+    // A replacement can be granted within the same second as its predecessor.
+    if (!atExplicit) args.at = new Date().toISOString()
+    guardTimestamp(record, args.at)
+    const last = record.stage_transitions.at(-1)
+    if (last.stage !== stage || last.exit !== undefined) throw new Refusal(`stage ${stage} is not the run's open stage (${last.stage})`)
+    const runDir = join(root, 'runs', record.run_id)
+    if (revoke) {
+      const grant = outstandingOverrides(record, runDir, stage).find((entry) => entry.round === round && entry.at === args['grant-at'])
+      if (!grant) throw new Refusal(`no outstanding upward override for ${stage} round ${round}`)
+      if (isBefore(args.at, grant.at)) throw new Refusal('revocation cannot be before the override')
+      if (receiptedPassNames(record).some((name) => name.startsWith(`${stage}-r${round}-`))) {
+        throw new Refusal('the extra pass is already receipted; adjudicate it before advancing')
+      }
+      grant.revocation = { actor: args.actor, instruction: args.instruction, at: args.at }
+      record.interventions.push({ kind: 'other', at: args.at, note: `revoked upward override: ${stage} round ${round} (${args.actor}): ${args.instruction}` })
+      return `revoked upward override (${stage} round ${round})`
+    }
+    const next = Math.max(0, ...adjudicatedRounds(runDir, stage)) + 1
+    // Only a stage that has converged on an adjudicated round can be
+    // overridden upward, so round 1 is never an extra pass.
+    if (next === 1) throw new Refusal(`${stage} has no adjudicated round; an upward override follows a converged round`)
+    if (round !== next) throw new Refusal(`an upward override authorizes the next unadjudicated ${stage} round, ${next}`)
+    const policy = readJson(join(runDir, 'policy.json'), 'run policy projection')
+    const cap = policy?.rounds?.[stage]
+    if (!Number.isInteger(cap)) throw new Refusal(`policy.json records no ${stage} cap`)
+    if (round > cap) throw new Refusal(`${stage} round ${round} is above the cap of ${cap}; record a cap authorization (authorize-cap) instead`)
+    if (grants.some((entry) => !entry.revocation)) {
+      throw new Refusal(`${stage} round ${round} already has an upward override`)
+    }
+    if (grants.some((entry) => entry.at === args.at)) throw new Refusal('a replacement grant needs a distinct --at timestamp')
+    requireConvergedRound(record, runDir, args, round - 1, policy)
+    record.upward_overrides = [...(record.upward_overrides ?? []), { stage, round, actor: args.actor, instruction: args.instruction, at: args.at }]
+    // The override is also a human touchpoint: the retro and dev-flow stats
+    // count it from interventions, in the same candidate.
+    record.interventions.push({ kind: 'other', at: args.at, note: `upward override: ${stage} round ${round} (${args.actor}): ${args.instruction}` })
+    return `upward override (${stage} round ${round})`
+  },
+  'recover-remediation'(record, args, context) {
+    if (record.outcome !== null) throw new Refusal('cannot recover a remediation on a closed run')
+    guardTimestamp(record, args.at)
+    if (!/^(0|[1-9][0-9]*)$/.test(args['transition-index'])) throw new UsageError('--transition-index must be a zero-based index')
+    const index = Number(args['transition-index'])
+    const remediation = remediationRecord(record, 'integration', args)
+    if (!remediation) throw new UsageError('--remediation-head and --remediation-findings are required')
+    const note = RECOVERY_PREFIX + JSON.stringify({ index, ...remediation })
+    record.interventions.push({ kind: 'other', at: args.at, note })
+    try {
+      const run = loadRunDir(join(context.root, 'runs', record.run_id))
+      recoveredRemediations(record, validatedIntegrationPasses(run))
+    } catch (error) {
+      throw new Refusal(error.message)
+    }
+    return `remediation recovery for stage_transitions[${index}]`
+  },
   intervention(record, args, context) {
     if (!['asked', 'other', 'prompt'].includes(args.kind)) throw new UsageError('--kind must be asked, other or prompt')
     const prompt = {}
@@ -1187,8 +1496,9 @@ const MUTATORS = {
       throw new UsageError('prompt fields require --kind prompt')
     }
     if (typeof args.note !== 'string' || args.note.trim() === '') throw new UsageError('--note is required')
+    if (args.note.trimStart().startsWith(RECOVERY_PREFIX)) throw new Refusal('use recover-remediation to record a remediation recovery')
     if (args.note.trimStart().startsWith(AUTHORITY_NOTE_PREFIX)) {
-      throw new Refusal('integration review authority is recorded only by integration-review-capture')
+      throw new Refusal('integration review authority is recorded only by integration-review-capture or settle-retained-review')
     }
     guardTimestamp(record, args.at)
     const note = args.ruling === undefined ? args.note : `${args.note}${rulingSuffix(context.common, record.run_id, args.ruling)}`
@@ -1293,11 +1603,20 @@ export function archiveOrchestratorFiles(root, slate, runId) {
   return entries
 }
 
+function releasingAfter(held, fn) {
+  try {
+    return fn()
+  } finally {
+    for (const release of held.reverse()) release()
+  }
+}
+
 function recordMutation(command, args, { check = false } = {}) {
   const { common, root } = stateRoot()
   const slate = requireId('slate', args.slate)
   const session = requireId('session', args.session)
   const runId = requireId('run-id', args['run-id'])
+  const atExplicit = args.at !== undefined
   args.at = resolveAt(args.at)
   assertRunOwner(root, slate, runId)
   if (check) {
@@ -1311,7 +1630,11 @@ function recordMutation(command, args, { check = false } = {}) {
     throw new UsageError('--from-stage, --record-digest and --generation apply only to transition')
   }
   const canonical = join(root, 'runs', runId, 'run.json')
-  const summary = withMutex(canonical, () => {
+  // A lock a mutator takes (the active pointer's) is held through publication
+  // and released before the run.json mutex, the reverse of the order taken.
+  const held = []
+  const holdPointerLock = (pointer) => { held.push(acquirePointerLock(pointer)) }
+  const summary = withMutex(canonical, () => releasingAfter(held, () => {
     const record = readJson(canonical, 'run record')
     const recordDigest = `sha256:${sha256File(canonical)}`
     if (record.run_id !== runId) throw new Refusal(`${canonical} records run_id ${JSON.stringify(record.run_id)}, not ${runId}`)
@@ -1324,7 +1647,7 @@ function recordMutation(command, args, { check = false } = {}) {
       if (retained && retained.state !== 'working') throw new Refusal('retained lane must pass reactivation admission before a fix round')
     }
     const candidate = check ? structuredClone(record) : record
-    const mutation = MUTATORS[command](candidate, args, { common, root, recordDigest })
+    const mutation = MUTATORS[command](candidate, args, { common, root, recordDigest, atExplicit, holdPointerLock })
     if (mutation === null) return null
     const { summary: result, afterValidate = null } = typeof mutation === 'string'
       ? { summary: mutation }
@@ -1342,7 +1665,7 @@ function recordMutation(command, args, { check = false } = {}) {
       writeValidated('run', canonical, candidate)
     }
     return result
-  })
+  }))
   if (check) return `checked ${summary === null ? 'no change (already recorded)' : summary} (read-only)`
   if (summary !== null && ['transition', 'bind-pr', 'promote', 'close'].includes(command)) projectRecordBestEffort(dirname(canonical))
   const retirement = command === 'promote' || command === 'close' ? retireActivePointer(runId) : null
@@ -2374,6 +2697,55 @@ function adjudicatedRounds(runDir, stage) {
     .map((match) => Number(match[1]))
 }
 
+function resolveBoundClone(binding, target, conductorRoot, execute) {
+  if (target === undefined) {
+    if (binding.repo !== undefined || binding.repo_root !== undefined) throw new Refusal('foreign clone binding has no matching planned repository')
+    return realpathSync(conductorRoot)
+  }
+  if (binding.repo !== target || typeof binding.repo_root !== 'string') throw new Refusal('foreign lane needs its provisioned repository binding')
+  if (!existsSync(binding.repo_root)) throw new Refusal(`foreign lane clone does not exist: ${binding.repo_root}`)
+  const repoRoot = realpathSync(binding.repo_root)
+  if (git(['rev-parse', '--show-toplevel'], repoRoot, execute) !== repoRoot || originRepository(repoRoot, execute) !== target) {
+    throw new Refusal('run clone origin does not match the planned lane repository')
+  }
+  refuseGrafts(repoRoot, execute)
+  return repoRoot
+}
+
+function readRegularJson(file, label) {
+  try {
+    if (!lstatSync(file).isFile()) throw new Refusal(`${label} is not a regular file: ${file}`)
+  } catch (error) {
+    if (error instanceof Refusal) throw error
+    if (error.code === 'ENOENT') throw new Refusal(`${label} not found: ${file}`)
+    throw new Refusal(`cannot inspect ${label}: ${file}`)
+  }
+  return readJson(file, label)
+}
+
+function readRegularRunOwner(root, runId) {
+  const ownerFile = join(root, 'runs', runId, 'owner-slate')
+  try {
+    if (!lstatSync(ownerFile).isFile()) {
+      throw new Refusal(`owner record ${ownerFile} is not a regular file; inspect it before writing this run`)
+    }
+  } catch (error) {
+    if (error instanceof Refusal) throw error
+    if (error.code === 'ENOENT') return null
+    throw new Refusal(`cannot inspect owner record ${ownerFile}`)
+  }
+  return readRunOwner(root, runId)
+}
+
+function parseIssueUrl(url) {
+  if (typeof url !== 'string') return null
+  const match = /^https?:\/\/[^/\s]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9][0-9]*)\/?$/i.exec(url)
+  if (!match) return null
+  const issue = Number(match[2])
+  if (!Number.isSafeInteger(issue)) return null
+  return { repo: repository(match[1]), issue }
+}
+
 // Run state stays in the conductor. Provisioning records the independently
 // verified clone for a foreign lane; never discover a branch by caller cwd.
 export function runRepository(runDir, conductorRoot = process.cwd(), execute) {
@@ -2400,20 +2772,179 @@ export function runRepository(runDir, conductorRoot = process.cwd(), execute) {
       }
     }
   }
-  if (target === undefined) {
-    if (binding.repo !== undefined || binding.repo_root !== undefined) throw new Refusal('foreign clone binding has no matching planned repository')
-    return realpathSync(conductorRoot)
+  return resolveBoundClone(binding, target, conductorRoot, execute)
+}
+
+// resolveEvidenceDestination — authoritative destination binding for issue
+// evidence publication and handoff (harmon-devkit#1405). Canonical
+// `run-<issue>-<name>` IDs preserve solo compatibility when no plan exists,
+// but never silently fall back when an owning validated plan conflicts.
+// Noncanonical run IDs require a real owner-slate and latest validated plan
+// with exactly one matching current or retained lane, cross-checking
+// repository, issue, branch, and run without scanning stale revisions.
+export function resolveEvidenceDestination({
+  runDir,
+  conductorRoot = process.cwd(),
+  runId,
+  branch,
+  repo,
+  issue,
+  slate,
+  execute,
+} = {}) {
+  const id = requireId('run-id', runId)
+  if (typeof runDir !== 'string' || runDir.length === 0) {
+    throw new Refusal('run directory is required to resolve evidence destination')
   }
-  if (binding.repo !== target || typeof binding.repo_root !== 'string') throw new Refusal('foreign lane needs its provisioned repository binding')
-  const repoRoot = realpathSync(binding.repo_root)
-  if (git(['rev-parse', '--show-toplevel'], repoRoot, execute) !== repoRoot || originRepository(repoRoot, execute) !== target) {
-    throw new Refusal('run clone origin does not match the planned lane repository')
+  if (typeof branch !== 'string' || branch.length === 0) {
+    throw new Refusal('branch is required to resolve evidence destination')
   }
-  refuseGrafts(repoRoot, execute)
-  return repoRoot
+  const requestedRepo = repository(repo)
+  let requestedIssue
+  if (issue !== undefined) {
+    const rawIssue = typeof issue === 'number' ? String(issue) : issue
+    if (typeof rawIssue !== 'string' || !/^[1-9][0-9]*$/.test(rawIssue) || !Number.isSafeInteger(Number(rawIssue))) {
+      throw new Refusal(`invalid destination issue ${JSON.stringify(issue)}`)
+    }
+    requestedIssue = Number(rawIssue)
+  }
+  if (slate !== undefined) requireId('slate', slate)
+
+  const { root } = stateRoot(conductorRoot, execute)
+  const expectedRunDir = join(root, 'runs', id)
+  if (!existsSync(runDir) || !existsSync(expectedRunDir) || realpathSync(runDir) !== realpathSync(expectedRunDir)) {
+    throw new Refusal(`run directory is not canonical for run ${id}: ${runDir}`)
+  }
+
+  const runPath = join(runDir, 'run.json')
+  const record = readRegularJson(runPath, 'run record')
+  if (record.run_id !== id) {
+    throw new Refusal(`run record ${runPath} records run_id ${JSON.stringify(record.run_id)}, not ${id}`)
+  }
+
+  const bindingFile = join(runDir, 'branch.json')
+  const binding = readRegularJson(bindingFile, 'run branch binding')
+  if (binding?.version !== 1 || binding.run_id !== id || typeof binding.branch !== 'string' || binding.branch.length === 0) {
+    throw new Refusal(`run branch binding is malformed for ${id}: ${bindingFile}`)
+  }
+  if (binding.branch !== branch) {
+    throw new Refusal(`branch ${branch} does not match run branch binding ${binding.branch}`)
+  }
+
+  const canonicalMatch = /^run-([1-9][0-9]*)-/.exec(id)
+  if (canonicalMatch && !Number.isSafeInteger(Number(canonicalMatch[1]))) {
+    throw new Refusal(`canonical run identity ${id} carries an out-of-range issue number`)
+  }
+  const canonicalIssue = canonicalMatch ? Number(canonicalMatch[1]) : null
+  if (canonicalIssue !== null && requestedIssue !== undefined && requestedIssue !== canonicalIssue) {
+    throw new Refusal(`issue does not match canonical run identity (${id} expects issue ${canonicalIssue}, got ${requestedIssue})`)
+  }
+
+  const owner = readRegularRunOwner(root, id)
+  if (slate !== undefined && owner !== null && owner !== slate) {
+    throw new Refusal(`run ${id} is owned by slate ${owner}, not ${slate}`)
+  }
+
+  const plan = owner === null ? null : currentPlan(root, owner, execute)
+  let matchedLane = null
+  if (plan !== null) {
+    const allLanes = [
+      ...plan.lanes,
+      ...(plan.retained_lanes ?? []).map((entry) => entry?.lane),
+    ]
+    const matches = allLanes.filter((entry) => entry?.run_id === id)
+    if (matches.length > 1) {
+      throw new Refusal(`run ${id} matches multiple lanes in latest validated plan for slate ${owner}`)
+    }
+    if (matches.length === 1) matchedLane = matches[0]
+  }
+
+  if (canonicalIssue === null) {
+    if (owner === null) {
+      throw new Refusal(`noncanonical run ${id} has no owner-slate record; cannot resolve evidence destination`)
+    }
+    if (plan === null) {
+      throw new Refusal(`noncanonical run ${id} has no validated plan for owning slate ${owner}`)
+    }
+    if (matchedLane === null) {
+      throw new Refusal(`noncanonical run ${id} has no matching current or retained lane in latest validated plan for slate ${owner}`)
+    }
+  }
+
+  if (matchedLane !== null) {
+    if (!Number.isSafeInteger(matchedLane.issue) || matchedLane.issue < 1) {
+      throw new Refusal(`planned lane for run ${id} has invalid issue ${JSON.stringify(matchedLane.issue)}`)
+    }
+    if (typeof matchedLane.branch !== 'string' || matchedLane.branch !== binding.branch) {
+      throw new Refusal(`planned lane branch ${JSON.stringify(matchedLane.branch)} conflicts with run branch binding ${JSON.stringify(binding.branch)}`)
+    }
+    if (canonicalIssue !== null && matchedLane.issue !== canonicalIssue) {
+      throw new Refusal(`canonical run identity ${id} (issue ${canonicalIssue}) conflicts with planned lane issue ${matchedLane.issue}`)
+    }
+    if (requestedIssue !== undefined && matchedLane.issue !== requestedIssue) {
+      throw new Refusal(`issue does not match planned lane binding (${id} expects issue ${matchedLane.issue}, got ${requestedIssue})`)
+    }
+
+    const plannedRepo = itemRepository(plan, matchedLane)
+    const conductorPlanRepo = plan.repo === undefined ? undefined : repository(plan.repo)
+    const foreignTarget = plannedRepo !== undefined && plannedRepo !== conductorPlanRepo ? plannedRepo : undefined
+    const laneRoot = resolveBoundClone(binding, foreignTarget, conductorRoot, execute)
+    const originRepo = originRepository(laneRoot, execute)
+    if (plannedRepo !== undefined && plannedRepo !== originRepo) {
+      throw new Refusal(`repository does not match planned lane repository (${plannedRepo} vs origin ${originRepo})`)
+    }
+    const boundRepo = plannedRepo ?? originRepo
+    if (requestedRepo !== boundRepo) {
+      throw new Refusal(`repository does not match bound run repository (${boundRepo}, got ${requestedRepo})`)
+    }
+
+    const issueMatches = plan.issues.filter((entry) => entry.number === matchedLane.issue && itemRepository(plan, entry) === plannedRepo)
+    if (issueMatches.length !== 1) {
+      throw new Refusal(`planned lane for run ${id} has no unique matching issue entry in latest validated plan`)
+    }
+    const parsedUrl = parseIssueUrl(issueMatches[0].url)
+    if (parsedUrl !== null && (parsedUrl.repo !== boundRepo || parsedUrl.issue !== matchedLane.issue)) {
+      throw new Refusal(`planned issue URL ${issueMatches[0].url} conflicts with bound destination ${boundRepo}#${matchedLane.issue}`)
+    }
+
+    return {
+      repo: boundRepo,
+      issue: matchedLane.issue,
+      branch: binding.branch,
+      laneRoot,
+      owner,
+      source: canonicalIssue !== null ? 'canonical+plan' : 'plan',
+    }
+  }
+
+  // Canonical run without a current/retained lane in a validated plan (solo or legacy fixture).
+  const laneRoot = runRepository(runDir, conductorRoot, execute)
+  const boundRepo = originRepository(laneRoot, execute)
+  if (requestedRepo !== boundRepo) {
+    throw new Refusal(`repository does not match bound run repository (${boundRepo}, got ${requestedRepo})`)
+  }
+  return {
+    repo: boundRepo,
+    issue: canonicalIssue,
+    branch: binding.branch,
+    laneRoot,
+    owner,
+    source: 'canonical',
+  }
 }
 
 // Shared refs resolve the lane head even when the lane worktree is elsewhere.
+// A new P2 `file` adjudication names its follow-up issue (harmon-devkit#2432):
+// the refusal message, or null. adjudicate and record-pass.sh's preflight
+// share it; both skip a byte-identical replay of an already-published round.
+export function unreferencedP2Filing(document) {
+  const unreferenced = (Array.isArray(document?.adjudications) ? document.adjudications : []).filter(
+    (entry) => entry?.disposition === 'file' && entry.adjudicated_priority === 'P2' && entry.reference?.type !== 'issue_number',
+  )
+  if (unreferenced.length === 0) return null
+  return `a P2 adjudicated file must name its follow-up issue (reference type issue_number): ${unreferenced.map((entry) => entry.finding_id).join(', ')}`
+}
+
 export function branchHead(runDir, conductorRoot = process.cwd(), execute) {
   const binding = join(runDir, 'branch.json')
   if (!existsSync(binding)) throw new Refusal(`${binding} is missing; the run is bound to no branch`)
@@ -2776,6 +3307,12 @@ const SIDE_EFFECTS = {
       if (!readFileSync(target).equals(bytes)) throw new Refusal(`${target} already exists with different content; a round is adjudicated once`)
       return null
     }
+    // A P2 filed at adjudication time names the follow-up issue it was filed
+    // as, so the filing can be found (harmon-devkit#2432). Enforced here, at
+    // write time, rather than in the schema: retained records written before
+    // this rule stay valid, and the replay above still accepts them.
+    const unreferenced = unreferencedP2Filing(document)
+    if (unreferenced !== null) throw new Refusal(unreferenced)
     const active = record.stage_transitions.at(-1).stage
     if (stage !== active) throw new Refusal(`adjudication is for stage ${stage}, but the run's active stage is ${active}`)
     const passes = receiptedPassNames(record)
@@ -2825,8 +3362,9 @@ const SIDE_EFFECTS = {
       try {
         git(['merge-base', '--is-ancestor', a, b], repoRoot)
         return true
-      } catch {
-        return false
+      } catch (error) {
+        if (error.status === 1) return false
+        throw new Refusal(`could not establish ancestry of ${a} and ${b}`)
       }
     }
     const history = []
@@ -3286,6 +3824,224 @@ function captureIntegrationReviewAuthority(args) {
   }
 }
 
+function assertLiveUnhandedOffIntegrationRun(record, root, slate, runId, branch, at) {
+  if (record.run_id !== runId) throw new Refusal(`run record records run_id ${JSON.stringify(record.run_id)}, not ${runId}`)
+  if (record.outcome !== null || record.promotion !== null) {
+    throw new Refusal(`retained terminal review recovery requires a live, unpromoted run (outcome=${JSON.stringify(record.outcome)})`)
+  }
+  guardTimestamp(record, at)
+  const lastStage = Array.isArray(record.stage_transitions) ? record.stage_transitions.at(-1) : null
+  if (lastStage?.stage !== 'integration' || (typeof lastStage.exit === 'string' && lastStage.exit.trim() !== '')) {
+    throw new Refusal('retained terminal review recovery requires an active integration stage')
+  }
+  const latestPlan = currentPlan(root, slate)
+  if (latestPlan === null) {
+    throw new Refusal(`retained terminal review recovery requires a current validated plan for slate ${slate}`)
+  }
+  const liveLane = (latestPlan.lanes ?? []).find((entry) => entry?.run_id === runId)
+  const retainedLane = (latestPlan.retained_lanes ?? []).find((entry) => entry.lane?.run_id === runId)
+  if (retainedLane && retainedLane.state !== 'working') {
+    throw new Refusal(`retained terminal review recovery requires a live working lane (lane is ${retainedLane.state})`)
+  }
+  const currentLane = liveLane ?? retainedLane?.lane ?? null
+  if (!currentLane) {
+    throw new Refusal(`retained terminal review recovery requires run ${runId} to be a current live lane in slate ${slate}'s latest plan`)
+  }
+  if (currentLane.branch !== branch) {
+    throw new Refusal(`current plan lane ${currentLane.lane} binds branch ${JSON.stringify(currentLane.branch)}, not ${branch}`)
+  }
+  const laneIssueKey = itemKey(latestPlan, currentLane, 'issue')
+  const issue = (latestPlan.issues ?? []).find((entry) => itemKey(latestPlan, entry, 'number') === laneIssueKey)
+  if (!issue) {
+    throw new Refusal(`current plan has no issue entry for lane ${currentLane.lane}`)
+  }
+  if (issue.verdict === 'handed-off' || issue.verdict === 'done') {
+    throw new Refusal(`retained terminal review recovery requires an unhanded-off lane (issue verdict is ${issue.verdict})`)
+  }
+  if ((latestPlan.merge_queue ?? []).some((entry) => itemKey(latestPlan, entry, 'issue') === laneIssueKey)) {
+    throw new Refusal('retained terminal review recovery requires an unhanded-off lane (issue is already in merge_queue)')
+  }
+  const pointerPath = activePointerPath(root, branch)
+  if (!existsSync(pointerPath)) {
+    throw new Refusal(`branch ${branch} has no active run pointer; retained terminal review recovery requires a live active pointer`)
+  }
+  const pointer = readJson(pointerPath, 'active run pointer')
+  if (pointer?.version !== 1 || pointer?.run_id !== runId || pointer?.branch !== branch ||
+      !Number.isSafeInteger(pointer?.generation) || pointer.generation < 1) {
+    throw new Refusal(`branch ${branch} active pointer is invalid or stale for run ${runId}`)
+  }
+}
+
+function assertRetainedPrBinding(record, snapshot) {
+  const binding = record?.pr_bindings?.at(-1)
+  if (!record?.pr || !binding) {
+    throw new Refusal('retained terminal review recovery requires an active PR binding on the run record')
+  }
+  let boundPath = ''
+  try {
+    boundPath = new URL(binding.url).pathname.replace(/^\/+|\/+$/g, '').toLowerCase()
+  } catch {
+    throw new Refusal('run record PR binding URL is invalid')
+  }
+  if (Number(record.pr.number) !== Number(binding.number) || record.pr.url !== binding.url ||
+      Number(binding.number) !== Number(snapshot.pr) ||
+      boundPath !== `${snapshot.repo}/pull/${snapshot.pr}`.toLowerCase()) {
+    throw new Refusal(`retained terminal attachment (${snapshot.repo}#${snapshot.pr}) does not match the run's PR binding`)
+  }
+}
+
+// Sanctioned owner recovery for a live, unhanded-off integration run whose
+// clean, terminal Codex review was retained (reserve + terminal attach) before
+// the PR head moved without an admitted integrator receipt. Accounts for that
+// exact cycle as spent history only — no receipt backfill, no counter reset,
+// no carry eligibility, and no current-head readiness credit.
+function settleRetainedReview(args) {
+  const { common, root } = stateRoot()
+  const slate = requireId('slate', args.slate)
+  const session = requireId('session', args.session)
+  const runId = requireId('run-id', args['run-id'])
+  const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+  if (reason === '') throw new UsageError('--reason is required')
+  const parentDigest = args['parent-authority-digest']
+  if (parentDigest !== undefined && !/^[0-9a-f]{64}$/.test(parentDigest)) {
+    throw new UsageError('--parent-authority-digest must be a 64-hex retained ruling digest')
+  }
+  const at = resolveAt(args.at)
+  refuseGrafts()
+  assertRunOwner(root, slate, runId)
+  acquireSlateLock({ root, slate, session, ownerToken: args['owner-token'] })
+  bindRunToSlate(root, slate, runId)
+  const runDir = join(root, 'runs', runId)
+  const canonical = join(runDir, 'run.json')
+  const priorRecord = readJson(canonical, 'run record')
+  validateFile('run', canonical, `existing ${canonical}`)
+  const { branch, head: localHead } = branchHead(runDir)
+  assertLiveUnhandedOffIntegrationRun(priorRecord, root, slate, runId, branch, at)
+  const priorAuthorities = retainedAuthorities(priorRecord, { common, runId })
+  const codexAuthorities = priorAuthorities.filter((entry) => (entry.authority.snapshot?.finder?.slug ?? 'codex-cloud') === 'codex-cloud')
+  if (codexAuthorities.length === 0) {
+    throw new Refusal('no retained Codex review authority exists for this run')
+  }
+  const frontier = codexAuthorities.at(-1)
+  if (parentDigest !== undefined && frontier.digest !== parentDigest) {
+    throw new Refusal(`--parent-authority-digest ${parentDigest} does not match the current Codex retained frontier ${frontier.digest}`)
+  }
+  if (frontier.kind === 'settle') {
+    throw new Refusal('retained Codex review frontier is already settled')
+  }
+  if (frontier.kind === 'reserve') {
+    throw new Refusal('retained Codex frontier is an unattached reservation; use settle-reservation and integration-review-capture --authority-kind settle instead')
+  }
+  if (frontier.kind === 'carry') {
+    throw new Refusal('retained Codex frontier is a carry authority; only an unreceipted clean terminal attach can be settled')
+  }
+  if (frontier.kind !== 'attach') {
+    throw new Refusal(`retained Codex frontier kind ${JSON.stringify(frontier.kind)} cannot be settled`)
+  }
+  const retained = frontier.authority.snapshot
+  if (retained.last_reviewed_verdict === 'findings') {
+    throw new Refusal('retained terminal review recorded findings; only clean terminal Codex cycles can be settled')
+  }
+  if (Number(retained.attempt) !== 1) {
+    throw new Refusal(`retained terminal review recovery applies only to single-attempt (attempt 1) clean Codex cycles (observed attempt ${retained.attempt})`)
+  }
+  if (!isCleanTerminalCodexAttach(retained)) {
+    throw new Refusal('retained frontier is not a clean, terminal single-attempt Codex review-comment attachment')
+  }
+  if (retained.run_id !== runId) {
+    throw new Refusal(`retained attachment run_id ${JSON.stringify(retained.run_id)} does not match ${runId}`)
+  }
+  assertRetainedPrBinding(priorRecord, retained)
+  const reserves = matchingReservesForAttach(priorAuthorities, retained)
+  if (reserves.length === 0) {
+    throw new Refusal('retained terminal attachment has no matching immutable reserve authority')
+  }
+  if (reserves.length > 1) {
+    throw new Refusal('retained terminal attachment matches multiple reserve authorities (ambiguous)')
+  }
+  if (hasAdmittedReceiptForCycle(priorRecord, retained, { common, runId })) {
+    throw new Refusal('retained terminal review cycle already has an admitted receipt')
+  }
+  const cycleOrdinal = Number(retained.charged_cycles) + Number(retained.exempt_cycles)
+  if (codexAuthorities.some((entry) => entry.kind === 'settle' &&
+      Number(entry.authority.snapshot.charged_cycles) + Number(entry.authority.snapshot.exempt_cycles) === cycleOrdinal)) {
+    throw new Refusal(`Codex cycle ${cycleOrdinal} is already settled`)
+  }
+  if (localHead === retained.head) {
+    throw new Refusal(`local branch ${branch} is still at retained reviewed head ${retained.head}; receipt the cycle instead of settling it`)
+  }
+  const pr = ghJson(['pr', 'view', String(retained.pr), '--repo', retained.repo, '--json', 'state,isDraft,headRefOid,headRefName'])
+  if (pr?.state !== 'OPEN' || pr?.isDraft !== true) {
+    throw new Refusal(`PR #${retained.pr} in ${retained.repo} must be an open draft (observed state=${JSON.stringify(pr?.state)}, isDraft=${JSON.stringify(pr?.isDraft)})`)
+  }
+  if (pr?.headRefName !== branch) {
+    throw new Refusal(`PR #${retained.pr} head branch ${JSON.stringify(pr?.headRefName)} does not match bound branch ${branch}`)
+  }
+  if (!/^[0-9a-f]{40}$/.test(pr?.headRefOid ?? '')) {
+    throw new Refusal(`live PR #${retained.pr} returned no valid 40-hex headRefOid`)
+  }
+  if (pr.headRefOid === retained.head) {
+    throw new Refusal(`PR #${retained.pr} is still on retained reviewed head ${retained.head}; receipt the cycle instead of settling it`)
+  }
+  if (localHead !== pr.headRefOid) {
+    throw new Refusal(`local branch ${branch} (${localHead}) does not match live PR #${retained.pr} head (${pr.headRefOid}); fetch and fast-forward before settling`)
+  }
+  const spentEntry = {
+    head: retained.head,
+    attempt: retained.attempt,
+    reserved_at: retained.reserved_at,
+    trigger_comment_id: retained.trigger_comment_id,
+    ...(retained.reservation_id != null ? { reservation_id: retained.reservation_id } : {}),
+    run_id: retained.run_id,
+    settled_at: at,
+    reason,
+  }
+  const snapshot = {
+    ...structuredClone(retained),
+    phase: 'spent',
+    settlement_kind: RETAINED_TERMINAL_SETTLEMENT,
+    settlement_head: pr.headRefOid,
+    spent_reservations: [spentEntry],
+  }
+  const authority = {
+    schema: 1,
+    kind: 'settle',
+    captured_at: at,
+    previous_authority_digest: priorAuthorities.at(-1)?.digest ?? null,
+    parent_authority_digest: frontier.digest,
+    snapshot,
+  }
+  return withMutex(canonical, () => releasingAfter([acquirePointerLock(activePointerPath(root, branch))], () => {
+    const record = readJson(canonical, 'run record')
+    validateFile('run', canonical, `existing ${canonical}`)
+    const currentBranch = branchHead(runDir)
+    if (currentBranch.branch !== branch || currentBranch.head !== pr.headRefOid) {
+      throw new Refusal(`local branch ${branch} moved during recovery (${currentBranch.head}); retry once synchronized`)
+    }
+    assertLiveUnhandedOffIntegrationRun(record, root, slate, runId, branch, at)
+    assertRetainedPrBinding(record, retained)
+    const currentPrior = retainedAuthorities(record, { common, runId })
+    if ((currentPrior.at(-1)?.digest ?? null) !== authority.previous_authority_digest) {
+      throw new Refusal('retained review authority changed while live PR binding was being verified; inspect the run and retry')
+    }
+    try {
+      validateAuthority(authority, currentPrior, record, { common, runId })
+    } catch (error) {
+      throw new Refusal(`retained terminal review settlement is invalid: ${error.message}`)
+    }
+    const content = Buffer.from(`${JSON.stringify(authority, null, 2)}\n`, 'utf8')
+    const digest = createHash('sha256').update(content).digest('hex')
+    const snapshotPath = join(common, 'dev-flow-v2', 'runs', runId, 'rulings', digest)
+    const note = `${authorityNote('settle', digest)} [ruling ${relative(common, snapshotPath)} sha256=${digest}]`
+    record.interventions.push({ kind: 'other', at, note })
+    validateCandidate('run', canonical, record)
+    publishExclusive(snapshotPath, content, 'ruling')
+    writeValidated('run', canonical, record)
+    retainedAuthorities(readJson(canonical, 'run record'), { common, runId })
+    return `recorded retained terminal review settlement (cycle ${cycleOrdinal} at ${retained.head} -> ${pr.headRefOid})`
+  }))
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -3294,7 +4050,7 @@ const VALUE_FLAGS = new Set([
   'slate', 'session', 'owner-token', 'run-id', 'stage', 'exit', 'at', 'kind', 'note', 'ruling', 'number', 'url',
   'decision', 'command', 'answered-by',
   'head', 'fingerprint', 'gate', 'outcome', 'milestone', 'issues', 'reason',
-  'remediation-head', 'remediation-findings', 'finder-state', 'from-stage', 'record-digest', 'generation',
+  'remediation-head', 'remediation-findings', 'transition-index', 'finder-state', 'from-stage', 'record-digest', 'generation',
   'pre-cycle-finding-id', 'pre-cycle-original-priority', 'pre-cycle-adjudicated-priority',
   'pre-cycle-source-head', 'pre-cycle-source-comment-id', 'pre-cycle-source-actor-id',
   'pre-cycle-source-created-at', 'pre-cycle-source-updated-at', 'pre-cycle-source-digest', 'pre-cycle-verification-head',
@@ -3410,6 +4166,24 @@ function main(argv) {
     return withMutex(planFile, () => laneInit(args))
   }
   if (command === 'integration-review-capture') return captureIntegrationReviewAuthority(parseFlags(rest))
+  if (command === 'settle-retained-review') {
+    return settleRetainedReview(parseFlags(rest, new Set(['slate', 'session', 'owner-token', 'run-id', 'reason', 'parent-authority-digest', 'at']), new Set()))
+  }
+  if (command === 'revoke-upward-override') {
+    return recordMutation(command, parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'grant-at']))))
+  }
+  if (command === 'upward-override') {
+    // Accept --rigor for existing callers. Only the run's retained rigor governs.
+    const args = parseScopeFlags(parseFlags(rest, new Set([...VALUE_FLAGS, 'repo-root', 'exit-engine', 'rigor', 'merge-base-policy']),
+      new Set(['merge-base-policy-absent'])))
+    if (!args.policy) throw new UsageError('--policy is required')
+    if ((args['merge-base-policy'] !== undefined) === Boolean(args['merge-base-policy-absent'])) {
+      throw new UsageError('supply exactly one of --merge-base-policy or --merge-base-policy-absent')
+    }
+    if (args['merge-base-policy'] === '') throw new UsageError('--merge-base-policy requires a non-empty file path')
+    if (args['repo-root']) process.chdir(args['repo-root'])
+    return recordMutation(command, args)
+  }
   if (command === 'takeover' || command === 'takeover-promote') {
     return takeoverMutation(command, parseFlags(rest, VALUE_FLAGS, new Set(['check'])))
   }
@@ -3419,7 +4193,7 @@ function main(argv) {
   }
   if (Object.hasOwn(SIDE_EFFECTS, command ?? '')) return sideEffectWrite(command, parseFlags(rest))
   if (!Object.hasOwn(MUTATORS, command ?? '')) {
-    throw new UsageError('run-record.mjs transition|authorize-cap|intervention|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
+    throw new UsageError('run-record.mjs transition|recover-remediation|authorize-cap|upward-override|revoke-upward-override|intervention|integration-review-capture|settle-retained-review|bind-pr|promote|close|prune [--dry-run] [--repo-root DIR]|solo-init|lane-init|receipt|adjudicate|ledger|lock … (see the header)')
   }
   return recordMutation(command, parseScopeFlags(parseFlags(rest, VALUE_FLAGS, BOOLEAN_FLAGS, new Set(['finder-state']))))
 }

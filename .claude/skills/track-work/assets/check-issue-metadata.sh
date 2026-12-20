@@ -55,18 +55,19 @@ optional, because an implementer whose harness declares no verified efforts
 records none. Each holds one value (the last implementer wins, so two
 implementers' values never sit side by side), and they are validated against
 the target checkout's agent-registry.json through the sibling
-implement/assets/record-implementer.sh: the family, its line and the line's
-version exist (including a retired version when that is what actually ran),
-and the effort is on the registry's effort_ladder. A retired version remains
-an after-the-fact record rather than an eligible routing choice. An unknown
-value is refused, never guessed. Agent drafts require all
+implement/assets/record-implementer.sh validate --require-registered. A
+proposal lacks a runtime attestation, so it requires a registered family,
+line and version (including historical versions), an effort on the registry
+ladder when supplied, and compliance with any version effort list. Use the
+implement skill's apply command to record an actual unlisted model with
+disclosure. Agent drafts require all
 three, a work type, and each active exclusive classification prefix from the
 manifest (area/layer/domain without a manifest; explicit none is a value).
 Human drafts are exempt from completeness. Agent --inapplicable is accepted only
 when a valid present manifest has no agent-writable axis:none member; the created
 issue then needs needs-triage. Otherwise agent drafts must use the axis:none label.
-Every creation recipe reserves needs-triage for incomplete filing or a failed
-classification write; preflight verifies its existence and agent writer policy
+An agent-authored (P3): umbrella also starts with needs-triage until its
+classification is verified. Preflight verifies marker existence and writer policy
 separately from draft authorship. The sibling triage/assets/triage-apply.sh
 supplies classification values.
 
@@ -1266,7 +1267,7 @@ if [ "$implementer_proposed" -eq 1 ]; then
     implementer_rc=0
     implementer_effort_args=()
     [ -z "$model_effort" ] || implementer_effort_args=(--effort "$model_effort")
-    implementer_err="$("$implementer_writer" validate --registry "$implementer_registry" \
+    implementer_err="$("$implementer_writer" validate --require-registered --registry "$implementer_registry" \
         --family "$model_family" --model "$model_line" --version "$model_version" \
         "${implementer_effort_args[@]+"${implementer_effort_args[@]}"}" 2>&1 >/dev/null)" || implementer_rc=$?
     case "$implementer_rc" in
@@ -1289,11 +1290,21 @@ if [ "$author_type" = human ] && { [ -n "$undecided" ] || [ "${#inapplicable[@]}
     { [ "$owner_type" = organization ] && [ -z "$issue_type" ]; }; }; then
     receipt_needs_triage=1
 fi
+# A new collector must stay unavailable to other filers through read-back.
+# Derive the marker here so the exact create receipt requires it too.
+triage_reason=""
+if [ "$author_type" = agent ] && [[ "$title" == "(P3): "* ]] && grep -Fxiq umbrella "$seen_labels"; then
+    receipt_needs_triage=1
+    triage_reason=pending-p3-collector
+elif [ "$receipt_needs_triage" -eq 1 ]; then
+    triage_reason=inapplicability-fallback
+    [ "$author_type" != human ] || triage_reason=incomplete-human-draft
+fi
 if [ "$receipt_needs_triage" -eq 1 ]; then
     echo "check-issue-metadata: create must carry --label needs-triage" >&2
 fi
 # Receipt minting is internal to this successful full-validation path.
-if python3 - "${repo_host:-github.com}/$repo_slug" "$title" "$body_file" "$receipt_needs_triage" "$author_type" \
+if python3 - "${repo_host:-github.com}/$repo_slug" "$title" "$body_file" "$triage_reason" \
     "${labels[@]+"${labels[@]}"}" 2>"$tmp/receipt-error" <<'PY_RECEIPT'
 import hashlib
 import json
@@ -1305,11 +1316,11 @@ import tempfile
 import time
 
 try:
-    repo, title, body_file, needs_triage, author_type, *labels = sys.argv[1:]
+    repo, title, body_file, triage_reason, *labels = sys.argv[1:]
     host, owner, name = repo.lower().split('/')
     repo = owner + '/' + name if host == 'github.com' else repo.lower()
     proposed = sorted(set(label.strip() for label in labels if label.strip()))
-    create_labels = sorted(set(proposed + (['needs-triage'] if needs_triage == '1' else [])))
+    create_labels = sorted(set(proposed + (['needs-triage'] if triage_reason else [])))
     value = dict(repo=repo, title=title,
                  body_sha256=hashlib.sha256(Path(body_file).read_bytes()).hexdigest(),
                  labels=create_labels)
@@ -1319,8 +1330,7 @@ try:
     directory = common.resolve() / 'track-work' / 'receipts'
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     document = dict(schema_version=1, draft=value, proposed_labels=proposed,
-                    needs_triage_reason=(('incomplete-human-draft' if author_type == 'human'
-                                          else 'inapplicability-fallback') if needs_triage == '1' else None),
+                    needs_triage_reason=triage_reason or None,
                     validated_at=time.time())
     temporary = None
     try:

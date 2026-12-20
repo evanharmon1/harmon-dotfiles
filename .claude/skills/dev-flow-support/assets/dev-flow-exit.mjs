@@ -23,7 +23,7 @@
 //     [--merge-base-policy <file> | --merge-base-policy-absent] \
 //     [--current-head <sha>] [--history <file> | --repo-root <dir>] \
 //     [--heads <file>] [--closure <dir>] [--validator <path>]
-//     [--verification-only] [--json]
+//     [--verification-only] [--receipts-partial] [--json]
 //
 // No --registry / --merge-base-registry / --task-targets here on purpose:
 // exit computation reads the RESOLVED policy shape (rounds, convergence,
@@ -267,6 +267,9 @@ function loadRunDir(dir) {
   const runRecordPath = path.join(dir, "run.json");
   if (!existsSync(runRecordPath)) throw new ExitIndeterminate(`run directory ${dir} has no run.json`);
   const runRecord = loadJson(runRecordPath);
+  if (Object.hasOwn(runRecord, "receipts_partial")) {
+    throw new ExitIndeterminate("run.json must not contain receipts_partial — only the caller can select partial receipts");
+  }
   // `receipts` is read by several callers before validateReceipts ever gets
   // to apply its own Array.isArray guard — latestActiveStage's for...of is
   // the first — so a present-but-non-array value threw a raw TypeError, and
@@ -352,7 +355,50 @@ function validateAdjudicationSchema(validatorPath, adjFile, passFiles) {
 // Receipt validation: run binding, chronology, finding-id uniqueness
 // ---------------------------------------------------------------------------
 
-function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
+// Run-span edges shared with checkStageTransitionsOrder in the schema
+// validator. Escalation is an outcome. Full-run history and policy-dependent
+// skips are checked separately by the readers that have that context.
+const ALLOWED_EDGES = {
+  kickoff: new Set(["claim"]),
+  claim: new Set(["explore", "plan", "implement"]),
+  explore: new Set(["plan"]),
+  plan: new Set(["implement"]),
+  implement: new Set(["verify", "integration"]),
+  verify: new Set(["challenge", "review", "security"]),
+  challenge: new Set(["implement", "review", "security"]),
+  review: new Set(["implement", "security"]),
+  security: new Set(["integration", "implement"]),
+  integration: new Set(["implement"]),
+};
+
+function isRunStage(stage) {
+  return typeof stage === "string" && Object.hasOwn(ALLOWED_EDGES, stage);
+}
+
+function isAllowedStageEdge(from, to) {
+  return isRunStage(from) && ALLOWED_EDGES[from].has(to);
+}
+
+// Retro's comment projection can omit stages between different round
+// stages. A mid-run start alone does not imply gaps between receipts.
+function receiptTransitions(runRecord, receiptsPartial = false) {
+  const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitions = [];
+  for (const [seq, receipt] of receipts.entries()) {
+    if (receipt?.kind !== "transition") continue;
+    if (!isRunStage(receipt.stage)) throw new ExitIndeterminate(`run.json transition at seq ${seq} names unknown stage ${JSON.stringify(receipt.stage)}`);
+    const previous = transitions.at(-1);
+    if (previous && (!receiptsPartial || previous.stage === receipt.stage) && !isAllowedStageEdge(previous.stage, receipt.stage)) {
+      throw new ExitIndeterminate(
+        `run.json receipts contain illegal transition ${JSON.stringify(previous.stage)} -> ${JSON.stringify(receipt.stage)} (seq ${previous.seq}, ${seq})`,
+      );
+    }
+    transitions.push({ ...receipt, seq });
+  }
+  return transitions;
+}
+
+function validateReceipts(runRecord, passes, { validatorPath, tmpDir, receiptsPartial = false }) {
   // A run record with no trusted identity of its own cannot bind anything
   // to it — every pass's run/initiated_by check below would otherwise
   // silently short-circuit to "nothing to compare against, so accept",
@@ -365,6 +411,7 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   }
   const diagnostics = [];
   const receipts = Array.isArray(runRecord.receipts) ? runRecord.receipts : [];
+  const transitionsInOrder = receiptTransitions(runRecord, receiptsPartial);
   const passSeqByName = new Map();
   receipts.forEach((r, idx) => {
     if (r.kind !== "pass") return;
@@ -395,34 +442,6 @@ function validateReceipts(runRecord, passes, { validatorPath, tmpDir }) {
   for (const [name, seq] of passSeqByName) {
     if (!passNamesOnDisk.has(name)) {
       throw new ExitIndeterminate(`run.json receipts name pass "${name}" (seq ${seq}) but no matching file exists under passes/ — receipt without evidence`);
-    }
-  }
-  // All transitions in receipt order, regardless of stage — used below to
-  // find whichever stage was ACTIVE immediately before a given pass arrived
-  // (not merely "some transition into this pass's stage happened earlier",
-  // which a stale pass arriving after the run moved on to a later stage
-  // would also satisfy).
-  const transitionsInOrder = receipts
-    .map((r, idx) => ({ ...r, seq: idx }))
-    .filter((r) => r.kind === "transition");
-
-  // Full lifecycle-edge legality (which stage-to-stage transitions are ever
-  // structurally legal — matching run.schema.json's own ALLOWED_EDGES) is
-  // deliberately NOT implemented here: this repo's own stage-regression
-  // valve (AGENTS.md) makes review -> challenge a LEGITIMATE re-entry, so a
-  // naive "no backward transition" rule would reject real trajectories, and
-  // getting the full graph right needs docs/product/domain.md's exact
-  // edges — out of scope for this pass; deferred as a P2 (see the PR's
-  // deferred findings). What IS caught here, cheaply and unambiguously
-  // regardless of which edges are legal: two transitions into the exact
-  // same stage with nothing between them is never meaningful (there is
-  // nothing a repeated "we are now in stage X" transition could legitimately
-  // record that the first one did not already).
-  for (let i = 1; i < transitionsInOrder.length; i++) {
-    if (transitionsInOrder[i].stage === transitionsInOrder[i - 1].stage) {
-      throw new ExitIndeterminate(
-        `run.json receipts contain two consecutive transitions into stage "${transitionsInOrder[i].stage}" (seq ${transitionsInOrder[i - 1].seq}, ${transitionsInOrder[i].seq}) with no transition between them`,
-      );
     }
   }
 
@@ -972,12 +991,1056 @@ function ledgerEntriesForOrigin(originPath, beforeRound, ledger) {
     .sort((a, b) => a.round - b.round);
 }
 
-function verifyProvenance(finding, ledger) {
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+const GIT_OVERRIDE_ENV_RE =
+  /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|PREFIX)$/;
+const MAX_ALIGN_LINES = 100_000;
+const MAX_ALIGN_DP_CELLS = 2_000_000;
+const ALIGN_NEG_INF = -1_000_000_000;
+const MAX_RENAME_CANDIDATES = 64;
+const MAX_RENAME_SCAN_LINES = MAX_ALIGN_LINES * 2;
+const MAX_RENAME_SCAN_BYTES = 32 * 1024 * 1024;
+
+function splitFileLines(buf, maxLines = MAX_ALIGN_LINES) {
+  if (buf.length === 0) return [];
+  let lineCount = 0;
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    lineCount++;
+    if (lineCount > maxLines) return null;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  const lines = new Array(lineCount);
+  let idx = 0;
+  pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl === -1) {
+      lines[idx++] = buf.subarray(pos);
+      break;
+    }
+    lines[idx++] = buf.subarray(pos, nl + 1);
+    pos = nl + 1;
+  }
+  return lines;
+}
+
+function isSafeRepoPath(filePath) {
+  if (typeof filePath !== "string" || filePath.length === 0) return false;
+  if (/[\0\r\n]/.test(filePath) || filePath.startsWith("/")) return false;
+  return filePath.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+function gitPlumbing(repoRoot, argv, { binary = false, input = undefined } = {}) {
+  const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
+  for (const key of Object.keys(env)) {
+    if (GIT_OVERRIDE_ENV_RE.test(key)) delete env[key];
+  }
+  const result = spawnSync("git", ["--no-replace-objects", "-C", repoRoot, ...argv], {
+    env,
+    input,
+    encoding: binary ? null : "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  return {
+    ok: !result.error && result.status === 0,
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
+
+function createGitProvenanceContext(repoRoot, rounds) {
+  if (typeof repoRoot !== "string" || repoRoot.length === 0) return null;
+  const roundHeads = new Map();
+  let conflict = false;
+  for (const r of rounds || []) {
+    if (!r || (r.status !== undefined && r.status !== "complete")) continue;
+    if (!Number.isInteger(r.round) || r.round < 1) {
+      conflict = true;
+      continue;
+    }
+    if (typeof r.reviewedHead === "string" && FULL_SHA_RE.test(r.reviewedHead)) {
+      if (roundHeads.has(r.round) && roundHeads.get(r.round) !== r.reviewedHead) {
+        conflict = true;
+      } else {
+        roundHeads.set(r.round, r.reviewedHead);
+      }
+    }
+  }
+  return {
+    repoRoot,
+    roundHeads,
+    conflict,
+    graftsChecked: null,
+    validCommits: new Map(),
+    ancestry: new Map(),
+    blobs: new Map(),
+    blobContents: new Map(),
+    stepNameStatus: new Map(),
+    renamePairChecks: new Map(),
+    diffHunks: new Map(),
+    alignPrep: new Map(),
+  };
+}
+
+function repoHasGrafts(ctx) {
+  if (ctx.graftsChecked !== null) return ctx.graftsChecked;
+  if (typeof process.env.GIT_GRAFT_FILE === "string" && process.env.GIT_GRAFT_FILE.length > 0) {
+    ctx.graftsChecked = true;
+    return true;
+  }
+  const gitDirRes = gitPlumbing(ctx.repoRoot, ["rev-parse", "--path-format=absolute", "--git-dir"]);
+  const commonDirRes = gitPlumbing(ctx.repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (!gitDirRes.ok || !commonDirRes.ok) {
+    ctx.graftsChecked = true;
+    return true;
+  }
+  const gitDir = gitDirRes.stdout.trim();
+  const commonDir = commonDirRes.stdout.trim();
+  const grafted =
+    !gitDir ||
+    !commonDir ||
+    existsSync(path.join(gitDir, "info", "grafts")) ||
+    existsSync(path.join(commonDir, "info", "grafts"));
+  ctx.graftsChecked = grafted;
+  return grafted;
+}
+
+function classifyObjectInRepo(ctx, sha) {
+  if (typeof sha !== "string" || !FULL_SHA_RE.test(sha)) return "error";
+  if (ctx.validCommits.has(sha)) return ctx.validCommits.get(sha);
+  const res = gitPlumbing(ctx.repoRoot, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], {
+    input: `${sha}\n`,
+  });
+  let state = "error";
+  if (res.ok && res.stderr === "") {
+    if (res.stdout === `${sha} commit\n`) state = "commit";
+    else if (res.stdout === `${sha} missing\n`) state = "missing";
+    else if (res.stdout === `${sha} blob\n` || res.stdout === `${sha} tree\n` || res.stdout === `${sha} tag\n`) {
+      state = "non-commit";
+    }
+  }
+  ctx.validCommits.set(sha, state);
+  return state;
+}
+
+function isCommitAncestorOrEqual(ctx, fromSha, toSha) {
+  if (fromSha === toSha) return classifyObjectInRepo(ctx, fromSha) === "commit";
+  const key = `${fromSha}\0${toSha}`;
+  if (ctx.ancestry.has(key)) return ctx.ancestry.get(key);
+  const res = gitPlumbing(ctx.repoRoot, ["merge-base", "--is-ancestor", fromSha, toSha]);
+  const ok = res.ok;
+  ctx.ancestry.set(key, ok);
+  return ok;
+}
+
+function readCommitBlob(ctx, commitSha, filePath) {
+  if (!isSafeRepoPath(filePath)) return null;
+  const key = `${commitSha}\0${filePath}`;
+  if (ctx.blobs.has(key)) return ctx.blobs.get(key);
+  const treeRes = gitPlumbing(ctx.repoRoot, ["-c", "core.quotePath=false", "ls-tree", "-z", commitSha, "--", `:(literal)${filePath}`]);
+  if (!treeRes.ok || treeRes.stderr !== "") {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  const entries = treeRes.stdout.split("\0");
+  if (entries.length > 0 && entries[entries.length - 1] === "") entries.pop();
+  if (entries.length !== 1) {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  const m = /^([0-9]+) (blob|tree|commit) ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(entries[0]);
+  if (!m) {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  const [, mode, type, oid, entryPath] = m;
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755") || entryPath !== filePath) {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  let blobData = ctx.blobContents.get(oid);
+  if (blobData === undefined) {
+    const catRes = gitPlumbing(ctx.repoRoot, ["cat-file", "blob", oid], { binary: true });
+    if (
+      !catRes.ok ||
+      (Buffer.isBuffer(catRes.stderr) && catRes.stderr.length > 0) ||
+      !Buffer.isBuffer(catRes.stdout) ||
+      catRes.stdout.includes(0)
+    ) {
+      blobData = { status: "unreadable" };
+      ctx.blobContents.set(oid, blobData);
+      ctx.blobs.set(key, null);
+      return null;
+    }
+    const lines = splitFileLines(catRes.stdout, MAX_ALIGN_LINES);
+    blobData = lines === null ? { status: "over-budget" } : { status: "ok", lines, byteLength: catRes.stdout.length };
+    ctx.blobContents.set(oid, blobData);
+  }
+  if (blobData.status === "unreadable") {
+    ctx.blobs.set(key, null);
+    return null;
+  }
+  if (blobData.status === "over-budget") {
+    const value = { oid, overBudget: true, lines: null, byteLength: null };
+    ctx.blobs.set(key, value);
+    return value;
+  }
+  const value = { oid, overBudget: false, lines: blobData.lines, byteLength: blobData.byteLength };
+  ctx.blobs.set(key, value);
+  return value;
+}
+
+function parseNameStatusZ(stdout) {
+  const fields = stdout.split("\0");
+  if (fields.length > 0 && fields[fields.length - 1] === "") fields.pop();
+  const records = [];
+  for (let i = 0; i < fields.length; ) {
+    const status = fields[i];
+    if (!status) return null;
+    const renamedOrCopied = /^[RC]/.test(status);
+    if (renamedOrCopied ? i + 2 >= fields.length : i + 1 >= fields.length) return null;
+    const source = fields[i + 1];
+    const dest = renamedOrCopied ? fields[i + 2] : source;
+    i += renamedOrCopied ? 3 : 2;
+    records.push({ status, source, dest });
+  }
+  return records;
+}
+
+// Ignore line terminators so a changed final newline cannot hide a surviving
+// line. Latin-1 maps every remaining byte to a distinct code point.
+function lineKeyForDisjointness(buf) {
+  let end = buf.length;
+  if (end > 0 && buf[end - 1] === 0x0a) {
+    end--;
+    if (end > 0 && buf[end - 1] === 0x0d) end--;
+  }
+  return buf.toString("latin1", 0, end);
+}
+
+function checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, sharesLine) {
+  if (sourcePath === destPath) return { status: "ambiguous" };
+  const key = `${fromSha}\0${toSha}\0${sourcePath}\0${destPath}`;
+  if (ctx.renamePairChecks.has(key)) return ctx.renamePairChecks.get(key);
+  const res = gitPlumbing(ctx.repoRoot, [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    fromSha, toSha, "--", `:(literal)${sourcePath}`, `:(literal)${destPath}`,
+  ]);
+  if (!res.ok || res.stderr !== "") {
+    const failed = { status: "error" };
+    ctx.renamePairChecks.set(key, failed);
+    return failed;
+  }
+  const records = parseNameStatusZ(res.stdout);
+  if (!records) {
+    const failed = { status: "parse-error" };
+    ctx.renamePairChecks.set(key, failed);
+    return failed;
+  }
+  const sourceRecords = records.filter((rec) => rec.source === sourcePath);
+  const destRecords = records.filter((rec) => rec.dest === destPath);
+  const gitUnrelated =
+    records.length === 2 &&
+    sourceRecords.length === 1 &&
+    (sourceRecords[0].status === "D" || sourceRecords[0].status === "T") &&
+    destRecords.length === 1 &&
+    (destRecords[0].status === "A" || destRecords[0].status === "T");
+  // Git silently reports D/A below its rename similarity threshold. Require
+  // disjoint line content as well before treating these paths as unrelated.
+  const result = { status: gitUnrelated && !sharesLine() ? "unrelated" : "ambiguous" };
+  ctx.renamePairChecks.set(key, result);
+  return result;
+}
+
+function checkRenameCandidatesUnrelated(
+  ctx,
+  fromSha,
+  toSha,
+  candidates,
+  { subject, candidateRole, fixedPath, fixedSource = false },
+) {
+  if (candidates.length === 0) return { ok: true };
+  if (candidates.length > MAX_RENAME_CANDIDATES) {
+    return {
+      ok: false,
+      reason: `${subject} has ${candidates.length} ${candidateRole}s (exceeds ${MAX_RENAME_CANDIDATES}); mechanical attribution is undecidable`,
+    };
+  }
+  const fixed = readCommitBlob(ctx, fixedSource ? fromSha : toSha, fixedPath);
+  if (!fixed || fixed.overBudget) {
+    return { ok: false, reason: `cannot compare lines for ${subject}; mechanical attribution is undecidable` };
+  }
+  let scannedLines = fixed.lines.length;
+  let scannedBytes = fixed.byteLength;
+  let fixedKeys;
+  for (const candidate of candidates) {
+    if (!isSafeRepoPath(candidate)) {
+      return { ok: false, reason: `${candidateRole} path "${candidate}" is unsafe to inspect; mechanical attribution is undecidable` };
+    }
+    const other = readCommitBlob(ctx, fixedSource ? toSha : fromSha, candidate);
+    if (!other || other.overBudget) {
+      return { ok: false, reason: `cannot compare ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable` };
+    }
+    // Charge cached pairs too, so the result is independent of finding order.
+    scannedLines += other.lines.length;
+    scannedBytes += other.byteLength;
+    if (scannedLines > MAX_RENAME_SCAN_LINES || scannedBytes > MAX_RENAME_SCAN_BYTES) {
+      return { ok: false, reason: `${subject} exceeds mechanical line-comparison budget; attribution is undecidable` };
+    }
+    const sourcePath = fixedSource ? fixedPath : candidate;
+    const destPath = fixedSource ? candidate : fixedPath;
+    const pair = checkPairNotRename(ctx, fromSha, toSha, sourcePath, destPath, () => {
+      if (fixed.oid === other.oid) return true;
+      fixedKeys ??= new Set(fixed.lines.map(lineKeyForDisjointness));
+      return other.lines.some((line) => fixedKeys.has(lineKeyForDisjointness(line)));
+    });
+    if (pair.status === "unrelated") continue;
+    if (pair.status === "error") {
+      return {
+        ok: false,
+        reason: `could not check ${candidateRole} "${candidate}" for ${subject}; mechanical attribution is undecidable`,
+      };
+    }
+    if (pair.status === "parse-error") {
+      return {
+        ok: false,
+        reason: `could not parse Git rename check for ${candidateRole} "${candidate}" against ${subject}; mechanical attribution is undecidable`,
+      };
+    }
+    return {
+      ok: false,
+      reason: `${subject} is ambiguous with ${candidateRole} "${candidate}"; mechanical attribution is undecidable`,
+    };
+  }
+  return { ok: true };
+}
+
+function checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests) {
+  const subject = `rename "${prevPath}" -> "${curPath}"`;
+  const competingSources = removedSources.filter((altSource) => altSource !== prevPath);
+  const srcCheck = checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingSources, {
+    subject,
+    candidateRole: "competing rename source",
+    fixedPath: curPath,
+  });
+  if (!srcCheck.ok) return srcCheck;
+
+  const competingDests = addedDests.filter((altDest) => altDest !== curPath);
+  return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, competingDests, {
+    subject,
+    candidateRole: "competing rename destination",
+    fixedSource: true,
+    fixedPath: prevPath,
+  });
+}
+
+function checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources) {
+  return checkRenameCandidatesUnrelated(ctx, fromSha, toSha, removedSources, {
+    subject: `addition "${curPath}"`,
+    candidateRole: "potential rename source",
+    fixedPath: curPath,
+  });
+}
+
+function readStepNameStatus(ctx, fromSha, toSha) {
+  const key = `${fromSha}\0${toSha}`;
+  if (ctx.stepNameStatus.has(key)) return ctx.stepNameStatus.get(key);
+  if (fromSha === toSha) {
+    const empty = { ok: true, byDest: new Map(), removedSources: [], addedDests: [] };
+    ctx.stepNameStatus.set(key, empty);
+    return empty;
+  }
+  const res = gitPlumbing(ctx.repoRoot, [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "-M", "--name-status", "-z",
+    fromSha, toSha,
+  ]);
+  if (!res.ok) {
+    const failed = { ok: false, reason: "could not read Git diff" };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  if (res.stderr !== "") {
+    const failed = {
+      ok: false,
+      reason: "Git diff reported warnings (rename analysis may be incomplete); mechanical attribution is undecidable",
+    };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  const records = parseNameStatusZ(res.stdout);
+  if (!records) {
+    const failed = { ok: false, reason: "could not parse Git diff name-status output" };
+    ctx.stepNameStatus.set(key, failed);
+    return failed;
+  }
+  const byDest = new Map();
+  const removedSources = [];
+  const seenSources = new Set();
+  const addedDests = [];
+  const seenDests = new Set();
+  for (const { status, source, dest } of records) {
+    if ((status === "D" || status.startsWith("R") || status === "T") && !seenSources.has(source)) {
+      seenSources.add(source);
+      removedSources.push(source);
+    }
+    if ((status === "A" || status.startsWith("R") || status.startsWith("C") || status === "T") && !seenDests.has(dest)) {
+      seenDests.add(dest);
+      addedDests.push(dest);
+    }
+    if (status === "D") continue;
+    if (byDest.has(dest)) {
+      byDest.get(dest).ambiguous = true;
+    } else {
+      byDest.set(dest, { status, source, dest, ambiguous: false });
+    }
+  }
+  const value = { ok: true, byDest, removedSources, addedDests };
+  ctx.stepNameStatus.set(key, value);
+  return value;
+}
+
+function parseDiffHunks(diffText) {
+  const hunks = [];
+  for (const line of diffText.split("\n")) {
+    if (line.startsWith("Binary files ") || line === "GIT binary patch") return null;
+    if (!line.startsWith("@@ ")) continue;
+    const m = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@/.exec(line);
+    if (!m) return null;
+    hunks.push({
+      oldStart: Number(m[1]),
+      oldCount: m[2] === undefined ? 1 : Number(m[2]),
+      newStart: Number(m[3]),
+      newCount: m[4] === undefined ? 1 : Number(m[4]),
+    });
+  }
+  return hunks;
+}
+
+function readBlobDiffHunks(ctx, fromOid, toOid, algorithm = null) {
+  if (fromOid === toOid) return [];
+  const key = `${fromOid}\0${toOid}\0${algorithm ?? "default"}`;
+  if (ctx.diffHunks.has(key)) return ctx.diffHunks.get(key);
+  const argv = [
+    "-c", "core.quotePath=false",
+    "diff", "--no-ext-diff", "--no-color", "--no-textconv", "--unified=0",
+    "--src-prefix=a/", "--dst-prefix=b/",
+  ];
+  if (algorithm) argv.push(`--diff-algorithm=${algorithm}`);
+  argv.push(fromOid, toOid);
+  const res = gitPlumbing(ctx.repoRoot, argv);
+  const hunks = res.ok ? parseDiffHunks(res.stdout) : null;
+  ctx.diffHunks.set(key, hunks);
+  return hunks;
+}
+
+function hunksToLineLists(hunks) {
+  const added = [];
+  const deleted = [];
+  for (const h of hunks) {
+    for (let i = 0; i < h.oldCount; i++) deleted.push(h.oldStart + i);
+    for (let i = 0; i < h.newCount; i++) added.push(h.newStart + i);
+  }
+  return { added, deleted };
+}
+
+function sameLineNumberList(actual, expected) {
+  if (!Array.isArray(actual) || !Array.isArray(expected)) return false;
+  if (actual.length !== expected.length) return false;
+  const sortedActual = [...actual].sort((a, b) => a - b);
+  const sortedExpected = [...expected].sort((a, b) => a - b);
+  for (let i = 0; i < sortedActual.length; i++) {
+    if (!Number.isInteger(sortedActual[i]) || sortedActual[i] < 1) return false;
+    if (sortedActual[i] !== sortedExpected[i]) return false;
+    if (i > 0 && sortedActual[i] === sortedActual[i - 1]) return false;
+  }
+  return true;
+}
+
+function mapLineFromHunks(curLine, hunks, fromLines, toLines) {
+  const m = fromLines.length;
+  const n = toLines.length;
+  let prevOld = 0;
+  let prevNew = 0;
+  let delta = 0;
+  for (const h of hunks) {
+    if (h.oldCount + h.newCount <= 0) return { kind: "ambiguous", reason: "empty diff hunk" };
+    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > m)) {
+      return { kind: "ambiguous", reason: "diff hunk old-side bounds exceed file length" };
+    }
+    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > n)) {
+      return { kind: "ambiguous", reason: "diff hunk new-side bounds exceed file length" };
+    }
+    if (h.oldCount === 0 && (h.oldStart < 0 || h.oldStart > m)) {
+      return { kind: "ambiguous", reason: "pure-insertion hunk old-side anchor exceeds file length" };
+    }
+    if (h.newCount === 0 && (h.newStart < 0 || h.newStart > n)) {
+      return { kind: "ambiguous", reason: "pure-deletion hunk new-side anchor exceeds file length" };
+    }
+    const oldBefore = h.oldCount > 0 ? h.oldStart - 1 : h.oldStart;
+    const newBefore = h.newCount > 0 ? h.newStart - 1 : h.newStart;
+    if (oldBefore < prevOld || newBefore < prevNew) {
+      return { kind: "ambiguous", reason: "diff hunks overlap or are out of order" };
+    }
+    if (oldBefore - prevOld !== newBefore - prevNew) {
+      return { kind: "ambiguous", reason: "diff hunk offsets are inconsistent with file lengths" };
+    }
+    prevOld = oldBefore + h.oldCount;
+    prevNew = newBefore + h.newCount;
+  }
+  if (m - prevOld !== n - prevNew) {
+    return { kind: "ambiguous", reason: "diff hunk totals are inconsistent with file lengths" };
+  }
+
+  for (const h of hunks) {
+    if (h.newCount > 0) {
+      if (curLine >= h.newStart && curLine < h.newStart + h.newCount) {
+        return { kind: "added", prevLine: null };
+      }
+      if (h.newStart + h.newCount <= curLine) delta += h.newCount - h.oldCount;
+    } else if (h.newStart < curLine) {
+      delta -= h.oldCount;
+    }
+  }
+  const prevLine = curLine - delta;
+  if (prevLine < 1 || prevLine > m) {
+    return { kind: "ambiguous", reason: `mapped prior line ${prevLine} is outside the prior file bounds` };
+  }
+  if (!fromLines[prevLine - 1].equals(toLines[curLine - 1])) {
+    return { kind: "ambiguous", reason: `line ${curLine} content does not match mapped prior line ${prevLine}` };
+  }
+  return { kind: "unchanged", prevLine };
+}
+
+function prepareOptimalAlignment(ctx, fromOid, toOid, fromLines, toLines, primaryHunks) {
+  const key = `${fromOid}\0${toOid}`;
+  if (ctx.alignPrep.has(key)) return ctx.alignPrep.get(key);
+
+  const m = fromLines.length;
+  const n = toLines.length;
+  if (m > MAX_ALIGN_LINES || n > MAX_ALIGN_LINES) {
+    const failed = { ok: false, reason: "file size exceeds mechanical alignment budget; attribution is undecidable" };
+    ctx.alignPrep.set(key, failed);
+    return failed;
+  }
+
+  // Intern line bytes into compact integer IDs so DP and gap checks run on Int32Arrays.
+  const lineToId = new Map();
+  let nextId = 0;
+  const fromIds = new Int32Array(m);
+  const toIds = new Int32Array(n);
+  for (let i = 0; i < m; i++) {
+    const k = fromLines[i].toString("latin1");
+    let id = lineToId.get(k);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(k, id);
+    }
+    fromIds[i] = id;
+  }
+  for (let j = 0; j < n; j++) {
+    const k = toLines[j].toString("latin1");
+    let id = lineToId.get(k);
+    if (id === undefined) {
+      id = nextId++;
+      lineToId.set(k, id);
+    }
+    toIds[j] = id;
+  }
+
+  // Verify primaryHunks forms a valid alignment whose unchanged gaps match byte-for-byte.
+  // That proves maxDel and maxIns upper-bound every optimal (maximum-LCS) alignment's
+  // deletion and insertion counts, so every optimal path stays inside diagonal band [-maxIns, maxDel].
+  let prevOld = 0;
+  let prevNew = 0;
+  let maxDel = 0;
+  let maxIns = 0;
+  for (const h of primaryHunks) {
+    if (h.oldCount + h.newCount <= 0) {
+      const failed = { ok: false, reason: "empty diff hunk" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.oldCount > 0 && (h.oldStart < 1 || h.oldStart + h.oldCount - 1 > m)) {
+      const failed = { ok: false, reason: "diff hunk old-side bounds exceed file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.newCount > 0 && (h.newStart < 1 || h.newStart + h.newCount - 1 > n)) {
+      const failed = { ok: false, reason: "diff hunk new-side bounds exceed file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.oldCount === 0 && (h.oldStart < 0 || h.oldStart > m)) {
+      const failed = { ok: false, reason: "pure-insertion hunk old-side anchor exceeds file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    if (h.newCount === 0 && (h.newStart < 0 || h.newStart > n)) {
+      const failed = { ok: false, reason: "pure-deletion hunk new-side anchor exceeds file length" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    const oldBefore = h.oldCount > 0 ? h.oldStart - 1 : h.oldStart;
+    const newBefore = h.newCount > 0 ? h.newStart - 1 : h.newStart;
+    if (oldBefore < prevOld || newBefore < prevNew) {
+      const failed = { ok: false, reason: "diff hunks overlap or are out of order" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    const gap = oldBefore - prevOld;
+    if (gap !== newBefore - prevNew) {
+      const failed = { ok: false, reason: "diff hunk offsets are inconsistent with file lengths" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+    for (let k = 0; k < gap; k++) {
+      if (fromIds[prevOld + k] !== toIds[prevNew + k]) {
+        const failed = { ok: false, reason: "unchanged lines outside diff hunks do not match" };
+        ctx.alignPrep.set(key, failed);
+        return failed;
+      }
+    }
+    prevOld = oldBefore + h.oldCount;
+    prevNew = newBefore + h.newCount;
+    maxDel += h.oldCount;
+    maxIns += h.newCount;
+  }
+  const tailGap = m - prevOld;
+  if (tailGap !== n - prevNew) {
+    const failed = { ok: false, reason: "diff hunk totals are inconsistent with file lengths" };
+    ctx.alignPrep.set(key, failed);
+    return failed;
+  }
+  for (let k = 0; k < tailGap; k++) {
+    if (fromIds[prevOld + k] !== toIds[prevNew + k]) {
+      const failed = { ok: false, reason: "unchanged trailing lines outside diff hunks do not match" };
+      ctx.alignPrep.set(key, failed);
+      return failed;
+    }
+  }
+
+  // Peel only provably forced common prefix/suffix lines: a leading/trailing
+  // equal line whose remaining occurrence count is 1 in BOTH files cannot match
+  // any other line, so omitting it from a common subsequence is strictly suboptimal.
+  const fromCounts = new Int32Array(nextId);
+  const toCounts = new Int32Array(nextId);
+  for (let i = 0; i < m; i++) fromCounts[fromIds[i]]++;
+  for (let j = 0; j < n; j++) toCounts[toIds[j]]++;
+
+  let prefix = 0;
+  while (
+    prefix < m &&
+    prefix < n &&
+    fromIds[prefix] === toIds[prefix] &&
+    fromCounts[fromIds[prefix]] === 1 &&
+    toCounts[toIds[prefix]] === 1
+  ) {
+    const id = fromIds[prefix];
+    fromCounts[id]--;
+    toCounts[id]--;
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    prefix + suffix < m &&
+    prefix + suffix < n &&
+    fromIds[m - 1 - suffix] === toIds[n - 1 - suffix] &&
+    fromCounts[fromIds[m - 1 - suffix]] === 1 &&
+    toCounts[toIds[n - 1 - suffix]] === 1
+  ) {
+    const id = fromIds[m - 1 - suffix];
+    fromCounts[id]--;
+    toCounts[id]--;
+    suffix++;
+  }
+
+  const prep = {
+    ok: true,
+    m,
+    n,
+    maxDel,
+    maxIns,
+    prefix,
+    suffix,
+    subFrom: fromIds.subarray(prefix, m - suffix),
+    subTo: toIds.subarray(prefix, n - suffix),
+  };
+  ctx.alignPrep.set(key, prep);
+  return prep;
+}
+
+function verifyUniqueOptimalLineOrigin(prep, curLine) {
+  if (!prep.ok) return { kind: "ambiguous", reason: prep.reason };
+  if (curLine <= prep.prefix) {
+    return { kind: "unchanged", prevLine: curLine };
+  }
+  if (curLine > prep.n - prep.suffix) {
+    return { kind: "unchanged", prevLine: prep.m - (prep.n - curLine) };
+  }
+
+  const subFrom = prep.subFrom;
+  const subTo = prep.subTo;
+  const subM = subFrom.length;
+  const subN = subTo.length;
+  const target = curLine - prep.prefix;
+  if (subM === 0) {
+    return { kind: "added", prevLine: null };
+  }
+
+  const maxDel = prep.maxDel;
+  const maxIns = prep.maxIns;
+  const bandWidth = maxDel + maxIns + 1;
+  if ((subN + 1) * bandWidth > MAX_ALIGN_DP_CELLS) {
+    return {
+      kind: "ambiguous",
+      reason: `line ${curLine} alignment exceeds mechanical complexity budget; attribution is undecidable`,
+    };
+  }
+
+  // Forward banded LCS DP on diagonals x - y in [-maxIns, maxDel] up to row y = target - 1.
+  let prev = new Int32Array(bandWidth);
+  let curr = new Int32Array(bandWidth);
+  prev.fill(ALIGN_NEG_INF);
+  const y0Max = Math.min(subM, maxDel);
+  for (let x = 0; x <= y0Max; x++) {
+    prev[x + maxIns] = 0;
+  }
+  for (let y = 1; y <= target - 1; y++) {
+    const toId = subTo[y - 1];
+    const xMin = Math.max(0, y - maxIns);
+    const xMax = Math.min(subM, y + maxDel);
+    curr.fill(ALIGN_NEG_INF);
+    for (let x = xMin; x <= xMax; x++) {
+      const slot = x - y + maxIns;
+      let best = ALIGN_NEG_INF;
+      if (slot + 1 < bandWidth && prev[slot + 1] > best) best = prev[slot + 1];
+      if (x > xMin && curr[slot - 1] > best) best = curr[slot - 1];
+      if (x > 0 && subFrom[x - 1] === toId && prev[slot] >= 0) {
+        const matchVal = prev[slot] + 1;
+        if (matchVal > best) best = matchVal;
+      }
+      curr[slot] = best;
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  const forwardRow = prev;
+
+  // Backward banded LCS DP on diagonals x - y in [-maxIns, maxDel] down to row y = target.
+  let next = new Int32Array(bandWidth);
+  curr.fill(ALIGN_NEG_INF);
+  next.fill(ALIGN_NEG_INF);
+  const ynMin = Math.max(0, subN - maxIns);
+  const ynMax = Math.min(subM, subN + maxDel);
+  for (let x = ynMin; x <= ynMax; x++) {
+    next[x - subN + maxIns] = 0;
+  }
+  for (let y = subN - 1; y >= target; y--) {
+    const toId = subTo[y];
+    const xMin = Math.max(0, y - maxIns);
+    const xMax = Math.min(subM, y + maxDel);
+    curr.fill(ALIGN_NEG_INF);
+    for (let x = xMax; x >= xMin; x--) {
+      const slot = x - y + maxIns;
+      let best = ALIGN_NEG_INF;
+      if (slot > 0 && next[slot - 1] > best) best = next[slot - 1];
+      if (x < xMax && curr[slot + 1] > best) best = curr[slot + 1];
+      if (x < subM && subFrom[x] === toId && next[slot] >= 0) {
+        const matchVal = next[slot] + 1;
+        if (matchVal > best) best = matchVal;
+      }
+      curr[slot] = best;
+    }
+    const tmp = next;
+    next = curr;
+    curr = tmp;
+  }
+  const backwardRow = next;
+
+  // Evaluate whether target line `target` can be unmatched (`added`) and/or matched
+  // to one or more distinct prior lines `i` in maximum-LCS (minimum-edit) alignments.
+  let bestWithout = -1;
+  const kMin = Math.max(0, target - maxIns);
+  const kMax = Math.min(subM, target - 1 + maxDel);
+  for (let k = kMin; k <= kMax; k++) {
+    const fVal = forwardRow[k - (target - 1) + maxIns];
+    const gVal = backwardRow[k - target + maxIns];
+    if (fVal >= 0 && gVal >= 0 && fVal + gVal > bestWithout) {
+      bestWithout = fVal + gVal;
+    }
+  }
+
+  let bestWith = -1;
+  let bestMatchLine = -1;
+  let bestMatchCount = 0;
+  const targetId = subTo[target - 1];
+  const iMin = Math.max(1, target - maxIns);
+  const iMax = Math.min(subM, target + maxDel);
+  for (let i = iMin; i <= iMax; i++) {
+    if (subFrom[i - 1] !== targetId) continue;
+    const slot = i - target + maxIns;
+    const fVal = forwardRow[slot];
+    const gVal = backwardRow[slot];
+    if (fVal >= 0 && gVal >= 0) {
+      const score = fVal + 1 + gVal;
+      if (score > bestWith) {
+        bestWith = score;
+        bestMatchLine = i;
+        bestMatchCount = 1;
+      } else if (score === bestWith) {
+        bestMatchCount++;
+      }
+    }
+  }
+
+  const optimalLcs = Math.max(bestWithout, bestWith);
+  if (optimalLcs < subM - maxDel) {
+    return {
+      kind: "ambiguous",
+      reason: `optimal alignment consistency check failed for line ${curLine}; mechanical attribution is undecidable`,
+    };
+  }
+  if (bestWith < bestWithout) {
+    return { kind: "added", prevLine: null };
+  }
+  if (bestWith > bestWithout && bestMatchCount === 1) {
+    return { kind: "unchanged", prevLine: bestMatchLine + prep.prefix };
+  }
+  return {
+    kind: "ambiguous",
+    reason: `line ${curLine} admits multiple equal-cost alignments with different origins; mechanical attribution is undecidable`,
+  };
+}
+
+function traceLineOriginInGit(finding, ledger, ctx) {
+  if (!Array.isArray(ledger)) {
+    return { ok: false, reason: "change ledger is not an array; mechanical attribution is undecidable" };
+  }
+  if (ctx.conflict) {
+    return { ok: false, reason: "conflicting retained round heads; mechanical attribution is undecidable" };
+  }
+  if (repoHasGrafts(ctx)) {
+    return { ok: false, reason: "repository history is grafted or unreadable; mechanical attribution is undecidable" };
+  }
+  if (typeof finding.reviewedHead !== "string" || !FULL_SHA_RE.test(finding.reviewedHead)) {
+    return { ok: false, reason: "finding lacks a valid reviewed commit SHA; mechanical attribution is undecidable" };
+  }
+  if (ctx.roundHeads.get(finding.round) !== finding.reviewedHead) {
+    return { ok: false, reason: `finding reviewed head does not match trusted round ${finding.round} head` };
+  }
+
+  const heads = [];
+  for (let r = 1; r <= finding.round; r++) {
+    const sha = ctx.roundHeads.get(r);
+    if (typeof sha !== "string" || !FULL_SHA_RE.test(sha)) {
+      return { ok: false, fallbackToLedger: false, reason: `trusted local Git history is missing round ${r}'s reviewed head` };
+    }
+    heads.push(sha);
+  }
+  const headStates = heads.map((sha) => classifyObjectInRepo(ctx, sha));
+  if (headStates.every((state) => state === "missing")) {
+    // Archived local-record replay (e.g. dev-flow-stats --verification-only):
+    // every expected round 1..finding.round has a valid recorded head and every
+    // one is explicitly confirmed absent from --repo-root's object database.
+    // Fall back to the retained stage ledger's direct attribution — unshifted
+    // direct matches verify, while shifted, ambiguous, or ledger-absent cases
+    // stay fail-closed unverified.
+    return { ok: false, fallbackToLedger: true, reason: "archived round commits are not present in --repo-root" };
+  }
+  for (let i = 0; i < heads.length; i++) {
+    if (headStates[i] !== "commit") {
+      return {
+        ok: false,
+        fallbackToLedger: false,
+        reason: `round ${i + 1}'s reviewed head could not be verified as a commit in --repo-root (${headStates[i]})`,
+      };
+    }
+  }
+  for (let r = 1; r < finding.round; r++) {
+    if (!isCommitAncestorOrEqual(ctx, heads[r - 1], heads[r])) {
+      return { ok: false, reason: `round ${r}'s reviewed commit is not an ancestor of round ${r + 1}'s commit` };
+    }
+  }
+
+  let curPath = finding.path;
+  let curLine = finding.line;
+  let curBlob = readCommitBlob(ctx, heads[finding.round - 1], curPath);
+  if (!curBlob) {
+    return { ok: false, reason: `anchor path "${curPath}" is missing, binary, or not a regular file at round ${finding.round}'s head` };
+  }
+  if (curBlob.overBudget) {
+    return {
+      ok: false,
+      reason: `anchor path "${curPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${finding.round}'s head; attribution is undecidable`,
+    };
+  }
+  if (curLine < 1 || curLine > curBlob.lines.length) {
+    return { ok: false, reason: `anchor line ${curLine} is outside "${curPath}" (${curBlob.lines.length} lines) at round ${finding.round}'s head` };
+  }
+
+  for (let r = finding.round - 1; r >= 1; r--) {
+    const fromSha = heads[r - 1];
+    const toSha = heads[r];
+    const matchingLedger = ledger.filter((e) => e && e.round === r && e.path === curPath);
+    if (matchingLedger.length > 1) {
+      return { ok: false, reason: `change ledger has conflicting entries for round ${r} at "${curPath}"` };
+    }
+    const ledgerEntry = matchingLedger[0] || null;
+    const stepDiff = readStepNameStatus(ctx, fromSha, toSha);
+    if (!stepDiff.ok) {
+      return { ok: false, reason: `${stepDiff.reason} (round ${r} -> round ${r + 1})` };
+    }
+    const { byDest, removedSources, addedDests } = stepDiff;
+    const diffRec = byDest.get(curPath) || null;
+
+    if (!diffRec) {
+      if (ledgerEntry !== null) {
+        return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${curPath}"` };
+      }
+      const fromBlob = readCommitBlob(ctx, fromSha, curPath);
+      if (!fromBlob || fromBlob.overBudget || fromBlob.oid !== curBlob.oid) {
+        return { ok: false, reason: `could not corroborate untouched blob for "${curPath}" at round ${r}'s head` };
+      }
+      curBlob = fromBlob;
+      continue;
+    }
+
+    if (diffRec.ambiguous || diffRec.status === "T" || diffRec.status.startsWith("C")) {
+      return { ok: false, reason: `non-linear or ambiguous file status "${diffRec.status}" for "${curPath}" in round ${r}` };
+    }
+
+    if (diffRec.status === "A") {
+      const expectedAdded = Array.from({ length: curBlob.lines.length }, (_, idx) => idx + 1);
+      if (
+        !ledgerEntry ||
+        (ledgerEntry.renamed_from ?? null) !== null ||
+        !sameLineNumberList(ledgerEntry.deleted_lines, []) ||
+        !sameLineNumberList(ledgerEntry.added_lines, expectedAdded)
+      ) {
+        return { ok: false, reason: `change ledger conflicts with Git file addition for round ${r} at "${curPath}"` };
+      }
+      const addCheck = checkAdditionUnambiguous(ctx, fromSha, toSha, curPath, removedSources);
+      if (!addCheck.ok) {
+        return { ok: false, reason: addCheck.reason };
+      }
+      return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
+    }
+
+    if (diffRec.status === "M" || diffRec.status.startsWith("R")) {
+      const renamed = diffRec.status.startsWith("R");
+      const prevPath = renamed ? diffRec.source : curPath;
+      const expectedRenamedFrom = renamed ? prevPath : null;
+      if (!ledgerEntry || (ledgerEntry.renamed_from ?? null) !== expectedRenamedFrom) {
+        return { ok: false, reason: `change ledger conflicts with Git history for round ${r} at "${curPath}"` };
+      }
+      const fromBlob = readCommitBlob(ctx, fromSha, prevPath);
+      if (!fromBlob) {
+        return { ok: false, reason: `prior blob "${prevPath}" is missing, binary, or not a regular file at round ${r}'s head` };
+      }
+      if (fromBlob.overBudget) {
+        return {
+          ok: false,
+          reason: `prior blob "${prevPath}" exceeds mechanical alignment budget (${MAX_ALIGN_LINES} lines) at round ${r}'s head; attribution is undecidable`,
+        };
+      }
+      if (renamed) {
+        const renameCheck = checkRenameUnambiguous(ctx, fromSha, toSha, prevPath, curPath, removedSources, addedDests);
+        if (!renameCheck.ok) {
+          return { ok: false, reason: renameCheck.reason };
+        }
+      }
+      const primaryHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, null);
+      if (primaryHunks === null) {
+        return { ok: false, reason: `could not parse Git diff hunks for round ${r} at "${curPath}"` };
+      }
+      const { added, deleted } = hunksToLineLists(primaryHunks);
+      if (!sameLineNumberList(ledgerEntry.added_lines, added) || !sameLineNumberList(ledgerEntry.deleted_lines, deleted)) {
+        return { ok: false, reason: `change ledger line numbers conflict with Git diff for round ${r} at "${curPath}"` };
+      }
+      if (fromBlob.oid === curBlob.oid) {
+        curPath = prevPath;
+        curBlob = fromBlob;
+        continue;
+      }
+      const primaryMap = mapLineFromHunks(curLine, primaryHunks, fromBlob.lines, curBlob.lines);
+      if (primaryMap.kind === "ambiguous") {
+        return { ok: false, reason: primaryMap.reason };
+      }
+      const alignPrep = prepareOptimalAlignment(ctx, fromBlob.oid, curBlob.oid, fromBlob.lines, curBlob.lines, primaryHunks);
+      const optimalMap = verifyUniqueOptimalLineOrigin(alignPrep, curLine);
+      if (optimalMap.kind === "ambiguous") {
+        return { ok: false, reason: optimalMap.reason };
+      }
+      if (primaryMap.kind !== optimalMap.kind || primaryMap.prevLine !== optimalMap.prevLine) {
+        return {
+          ok: false,
+          reason: `Git diff disagrees with unique optimal alignment on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
+        };
+      }
+      for (const alg of ["myers", "patience", "histogram"]) {
+        const algHunks = readBlobDiffHunks(ctx, fromBlob.oid, curBlob.oid, alg);
+        if (algHunks === null) {
+          return { ok: false, reason: `could not compute ${alg} diff for round ${r} at "${curPath}"` };
+        }
+        const algMap = mapLineFromHunks(curLine, algHunks, fromBlob.lines, curBlob.lines);
+        if (algMap.kind !== optimalMap.kind || algMap.prevLine !== optimalMap.prevLine) {
+          return {
+            ok: false,
+            reason: `diff algorithms disagree on line ${curLine} at "${curPath}" in round ${r}; mechanical attribution is undecidable`,
+          };
+        }
+      }
+      if (optimalMap.kind === "added") {
+        return { ok: true, introducedAtRound: r, introducedPath: curPath, introducedLine: curLine };
+      }
+      curPath = prevPath;
+      curLine = optimalMap.prevLine;
+      curBlob = fromBlob;
+      continue;
+    }
+
+    return { ok: false, reason: `unsupported Git diff status "${diffRec.status}" for "${curPath}" in round ${r}` };
+  }
+
+  return { ok: true, introducedAtRound: null, originPath: curPath, originLine: curLine };
+}
+
+function verifyProvenance(finding, ledger, gitContext = null) {
   if (ledger === null) {
     return { status: "unverified", value: finding.provenance, reason: "no change ledger is available to verify against" };
   }
-  if (finding.line === null || finding.line === undefined) {
+  if (finding.line === null || finding.line === undefined || !Number.isInteger(finding.line) || finding.line < 1) {
     return { status: "unverified", value: finding.provenance, reason: "not line-anchored" };
+  }
+  if (gitContext && gitContext.repoRoot && Number.isInteger(finding.round) && finding.round >= 2) {
+    const traced = traceLineOriginInGit(finding, ledger, gitContext);
+    if (traced.ok) {
+      if (traced.introducedAtRound !== null) {
+        const computed = `round:${traced.introducedAtRound}`;
+        if (finding.provenance === computed) return { status: "verified", value: computed };
+        return {
+          status: "corrected",
+          value: computed,
+          reason: `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to line ${traced.introducedLine} at ${traced.introducedPath}, introduced by round ${traced.introducedAtRound}'s fix`,
+        };
+      }
+      if (finding.provenance === "original") return { status: "verified", value: "original" };
+      return {
+        status: "corrected",
+        value: "original",
+        reason: `asserted "${finding.provenance}" but line ${finding.line} at ${finding.path} traces to unchanged original line ${traced.originLine} at ${traced.originPath}`,
+      };
+    }
+    if (!traced.fallbackToLedger) {
+      return { status: "unverified", value: finding.provenance, reason: traced.reason };
+    }
   }
   const originPath = resolveOriginPath(finding.path, finding.round, ledger);
   const relevant = ledgerEntriesForOrigin(originPath, finding.round, ledger);
@@ -1121,14 +2184,15 @@ function verifyFingerprint(finding, allByStageId, ledger) {
   return { status: "verified", value: finding.fingerprint, targetDisposition: target.disposition };
 }
 
-function applyVerification(rounds, ledger) {
+function applyVerification(rounds, ledger, { repoRoot = null } = {}) {
   const corrections = [];
   const allByStageId = new Map();
   for (const r of rounds) for (const f of r.findings) allByStageId.set(f.id, f);
+  const gitContext = createGitProvenanceContext(repoRoot, rounds);
 
   for (const r of rounds) {
     for (const f of r.findings) {
-      const pv = verifyProvenance(f, ledger);
+      const pv = verifyProvenance(f, ledger, gitContext);
       f.verifiedProvenance = pv.value;
       f.provenanceStatus = pv.status;
       if (pv.status === "corrected") {
@@ -1730,8 +2794,9 @@ function isGatingEntry(entry) {
 // integrator pass per round (stage integration accepts exactly one --pass),
 // each schema- and run-bound, and each adjudication validated against its
 // own pass. Returns the rounds in ascending order.
-async function loadIntegrationRounds(runDir, validatorPath) {
+function validatedIntegrationPasses(runDir, validatorPath = DEFAULT_VALIDATOR, receiptsPartial = false) {
   const { runRecord } = runDir;
+  receiptTransitions(runRecord, receiptsPartial);
   if (typeof runRecord.run_id !== "string" || !runRecord.run_id) {
     throw integrationIndeterminate("run.json has no run_id — cannot bind any integrator pass to an active run identity", "run-unbound");
   }
@@ -1768,7 +2833,12 @@ async function loadIntegrationRounds(runDir, validatorPath) {
     if (!check.ok) throw integrationIndeterminate(`adjudication ${a.name} is invalid: ${check.message}`, "invalid-adjudication");
     entry.adjudication = a;
   }
-  const rounds = [...byRound.values()].sort((x, y) => x.round - y.round);
+  return [...byRound.values()].sort((x, y) => x.round - y.round);
+}
+
+async function loadIntegrationRounds(runDir, validatorPath, receiptsPartial = false) {
+  const { runRecord } = runDir;
+  const rounds = validatedIntegrationPasses(runDir, validatorPath, receiptsPartial);
   const { checkerCycleHistory } = await import("./lib/checker-cycle-history.mjs");
   let history;
   try { history = checkerCycleHistory(runRecord, runDir.directory); }
@@ -1829,12 +2899,81 @@ function firstRetainedReservation(runRecord, dir) {
   return times.length === 0 ? null : Math.min(...times);
 }
 
-function loadRemediationPushes(runRecord, adjudications = [], dir = null, integrationCap = null, requiresCodex = integrationCap !== 0) {
+// A repair is an owner intervention, never an edit to stage history. Re-prove
+// it on every read, using the pass receipts on either side of this exact loop.
+// Looking up a head or finding anywhere in the run would let a later push
+// explain an earlier gap.
+const RECOVERY_PREFIX = "remediation-recovery v1 ";
+
+function recoveredRemediations(record, rounds) {
+  const recovered = new Map();
+  for (const entry of record.interventions ?? []) {
+    if (!entry?.note?.startsWith(RECOVERY_PREFIX)) continue;
+    const refuse = (reason) => {
+      throw integrationIndeterminate(`invalid remediation recovery: ${reason}`, "remediation-recovery-invalid");
+    };
+    let repair;
+    try { repair = JSON.parse(entry.note.slice(RECOVERY_PREFIX.length)); }
+    catch { refuse("malformed record"); }
+    const { index, head, findings } = repair ?? {};
+    const stages = record.stage_transitions ?? [];
+    const target = stages[index];
+    const integrations = stages.flatMap((t, i) => t?.stage === "integration" ? [i] : []);
+    const visit = integrations.indexOf(index);
+    if (entry.kind !== "other" || visit < 1 || target.remediation !== undefined || recovered.has(index)) {
+      refuse("expected one missing remediation at the specified re-entry index");
+    }
+
+    const receipts = record.receipts ?? [];
+    const visits = receipts.flatMap((r, i) => r.kind === "transition" && r.stage === "integration" ? [i] : []);
+    const start = visits[visit];
+    const previous = visits[visit - 1];
+    const prior = integrations[visit - 1];
+    const between = receipts.slice(previous + 1, start);
+    // A return can go through verify and security. Match the entire path,
+    // but collect findings only until the preceding integration visit ends.
+    const path = between.filter((r) => r.kind === "transition");
+    if (receipts[start]?.entered_at !== target.entered_at ||
+        receipts[previous]?.entered_at !== stages[prior].entered_at ||
+        path[0]?.stage !== "implement" || path.length !== index - prior - 1 ||
+        path.some((r, i) => r.stage !== stages[prior + 1 + i].stage ||
+          r.entered_at !== stages[prior + 1 + i].entered_at)) refuse("transition receipts do not match the loop");
+
+    const passes = new Map(rounds.filter((r) => r.pass).map((r) => [r.pass.name, r]));
+    const before = between.slice(0, between.indexOf(path[0])).map((r) => r.kind === "pass" && passes.get(r.file));
+    const after = passes.get(receipts[start + 1]?.file);
+    const completed = (r) => r?.pass?.envelope.status === "completed" &&
+      !integrationCycle(r)?.carried && [0, 10].includes(integrationCycle(r)?.exit_code) &&
+      roundHead(r) === r.pass.envelope.head;
+    if (receipts[start + 1]?.kind !== "pass" || !completed(after) || roundHead(after) !== head ||
+        !(settledAt(after) > realInstant(target.entered_at) && settledAt(after) <= realInstant(entry.at)) ||
+        (stages[index + 1] && settledAt(after) > realInstant(stages[index + 1].entered_at))) {
+      refuse("head must match the first completed review of the re-entry");
+    }
+    if (!before.length || before.some((r) => !completed(r) || r.round >= after.round ||
+        integrationCycle(r).cycle >= integrationCycle(after).cycle || roundHead(r) === head ||
+        settledAt(r) < realInstant(stages[prior].entered_at) || settledAt(r) > realInstant(stages[prior + 1].entered_at) ||
+        (!r.adjudication && r.pass.envelope.payload.findings.length))) {
+      refuse("missing or inconsistent preceding review evidence");
+    }
+    const fixed = before.flatMap((r) => (r.adjudication?.doc.adjudications ?? [])
+      .filter((e) => ["fix", "restructure", "delete"].includes(e.disposition)).map((e) => e.finding_id));
+    if (!Array.isArray(findings) || !fixed.length || findings.length !== fixed.length ||
+        new Set(findings).size !== findings.length || fixed.some((id) => !findings.includes(id))) {
+      refuse("finding ids must match the preceding integration fixes");
+    }
+    recovered.set(index, { head, findings });
+  }
+  return recovered;
+}
+
+function loadRemediationPushes(runRecord, rounds, adjudications = [], dir = null, integrationCap = null, requiresCodex = integrationCap !== 0) {
   const transitions = runRecord.stage_transitions ?? [];
   if (!Array.isArray(transitions)) {
     throw integrationIndeterminate("run.json's stage_transitions is present but not an array — remediation pushes cannot be read", "remediation-malformed");
   }
   const pushes = [];
+  const recovered = recoveredRemediations(runRecord, rounds);
   const preCycles = [];
   const admissions = dir ? retainedPreCycleAdmissions(runRecord, dir) : new Map();
   // A disabled or optional Codex finder has no cycle to reserve. Its narrow
@@ -1851,7 +2990,7 @@ function loadRemediationPushes(runRecord, adjudications = [], dir = null, integr
     const priorIntegrationEntry = lastIntegrationTransition;
     const reentry = t?.stage === "integration" && priorIntegrationEntry !== null;
     if (t?.stage === "integration") lastIntegrationTransition = t;
-    const rem = t?.remediation;
+    const rem = recovered.has(index) ? recovered.get(index) : t?.remediation;
     if (rem === undefined) {
       if (reentry) unrecorded++;
       continue;
@@ -2012,6 +3151,9 @@ function assembleIntegrationCycles(rounds, accounting, settlements) {
       if (cc.cycle !== ordinal && cc.cycle !== ordinal + 1 && !spentGap) {
         throw integrationIndeterminate(`integration round ${r.round} reports cycle ${cc.cycle} after cycle ${ordinal} — cycle ordinals run 1, 2, 3, … with a carry or retry repeating the current one`, "cycle-sequence");
       }
+      // Even a timeout advances the ordinal. A later completion of this
+      // same cycle will no longer see the settlement gap.
+      if (spentGap) streak = 0;
       ordinal = cc.cycle;
     }
     const completed = cc !== null && !cc.carried && (cc.exit_code === 0 || cc.exit_code === 10);
@@ -2190,8 +3332,11 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     }
   }
 
+  const latest = cycles.at(-1);
+  const trailingSettled = Boolean(latest) && settlements.cycles.some((cycle) => cycle.cycle > latest.cycle);
+  const effectiveStreak = trailingSettled ? 0 : streak;
   const summary = cycles.map((c) => ({ cycle: c.cycle, rounds: c.rounds, head: c.head, clean: c.clean, tell: isTell(c) }));
-  const base = { stage: "integration", rounds_counted: cycles.length, next_round: null, clean_streak: streak, cycles: summary };
+  const base = { stage: "integration", rounds_counted: cycles.length, next_round: null, clean_streak: effectiveStreak, cycles: summary };
   if (ceiling > integrationCap) base.authorized_ceiling = ceiling;
   if (awaiting !== null) base.incomplete_round = awaiting;
   if (integrationCap === 0) {
@@ -2200,11 +3345,17 @@ async function computeIntegrationExit(rounds, integrationCap, { pushes = [], pre
     }
     return { ...base, outcome: "capped", reason: "disabled", action: "advance" };
   }
-  const latest = cycles.at(-1);
   if (awaiting !== null) return { ...base, outcome: "continue", reason: "awaiting_adjudication", action: "adjudicate" };
   if (!latest) {
     if (settledSpend >= ceiling) return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
     const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), 0);
+    return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
+  }
+  if (trailingSettled) {
+    if (Math.max(latest.charged, settledSpend) >= ceiling) {
+      return { ...base, outcome: "capped", reason: "cap_reached_without_completed_cycle", action: "escalate" };
+    }
+    const ordinal = settlements.cycles.reduce((last, cycle) => Math.max(last, cycle.cycle), latest.cycle);
     return { ...base, outcome: "continue", reason: "no_completed_cycle", action: "dispatch", next_round: ordinal + 1 };
   }
   if (isTell(latest)) {
@@ -2233,8 +3384,9 @@ async function integrationExitForRunDir(dir, { integrationCap, validatorPath = D
   }
   const { codexRequired } = await import("./lib/integration-finder-requirements.mjs");
   const requiresCodex = codexRequired(runDir.runRecord, policy, integrationCap);
-  return computeIntegrationExit(await loadIntegrationRounds(runDir, validatorPath), integrationCap, {
-    ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, recordDir: dir, requiresCodex,
+  const rounds = await loadIntegrationRounds(runDir, validatorPath);
+  return computeIntegrationExit(rounds, integrationCap, {
+    ...loadRemediationPushes(runDir.runRecord, rounds, runDir.adjudications, dir, integrationCap, requiresCodex), run: runDir.runRecord, recordDir: dir, requiresCodex,
   });
 }
 
@@ -2549,9 +3701,12 @@ async function main() {
     return 1;
   }
 
+  const receiptsPartial = args["receipts-partial"] === true;
   let runDir;
   try {
     runDir = loadRunDir(args.run);
+    // Stage selection (including stage-not-active) assumes a valid history.
+    receiptTransitions(runDir.runRecord, receiptsPartial);
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
       return indeterminate(args, err.message);
@@ -2568,11 +3723,12 @@ async function main() {
     const requiresCodex = codexRequired(runDir.runRecord, resolved, resolved.rounds.integration);
     let verdict;
     try {
+      const rounds = await loadIntegrationRounds(runDir, args.validator || DEFAULT_VALIDATOR, receiptsPartial);
       verdict = await computeIntegrationExit(
-        await loadIntegrationRounds(runDir, args.validator || DEFAULT_VALIDATOR),
+        rounds,
         resolved.rounds.integration,
         {
-          ...loadRemediationPushes(runDir.runRecord, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
+          ...loadRemediationPushes(runDir.runRecord, rounds, runDir.adjudications, args.run, resolved.rounds.integration, requiresCodex),
           run: runDir.runRecord,
           recordDir: args.run,
           requiresCodex,
@@ -2842,6 +3998,7 @@ async function main() {
     ({ validPasses, diagnostics } = validateReceipts(runDir.runRecord, runDir.passes, {
       validatorPath,
       tmpDir,
+      receiptsPartial,
     }));
   } catch (err) {
     if (err instanceof ExitIndeterminate) {
@@ -3068,7 +4225,9 @@ async function main() {
   // not part of the trajectory being certified, so a claim referencing one
   // has no legitimate target to verify against, retained or not.
   const { retained: ancestryRetainedForVerification } = ancestryRetainedRounds(rounds, currentHead, ancestryOpts);
-  const corrections = applyVerification(ancestryRetainedForVerification, ledger);
+  const corrections = applyVerification(ancestryRetainedForVerification, ledger, {
+    repoRoot: args["repo-root"] || null,
+  });
 
   // The full (pre-ancestry-filter) trajectory, for a caller that reports
   // history rather than gates on it (harmon-devkit#1001) — deliberately
@@ -3329,6 +4488,11 @@ if (isMain) {
 }
 
 export {
+  RECOVERY_PREFIX,
+  recoveredRemediations,
+  validatedIntegrationPasses,
+  isRunStage,
+  isAllowedStageEdge,
   ExitIndeterminate,
   computeSplitCandidate,
   loadRunDir,

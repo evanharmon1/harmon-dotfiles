@@ -56,16 +56,8 @@
           "stage": {
             "description": "Only the stages within the run's own defined span: docs/product/domain.md's Concepts table scopes a 'run' to 'from kickoff until ready-for-review or until it ends earlier' — the same boundary specs/dev-flow-v2.md's Results section draws when it says everything after ready-for-review 'is derived at read time ... never written by an actor'. merge/deployment/release/smoke (stages 11-14) are the explicit examples given there (from the PR timeline and repository-wide workflow/release signals, never a stage_transitions entry); retro and wrap (15-16) are excluded for the identical reason — domain.md's own lifecycle table places both after merge, so they too fall outside the run's defined span even though the spec does not name them individually. 'escalate' is not a named stage at all (it is a terminal edge in that doc's state diagram) — an escalated run instead sets `outcome: escalated` and its last real stage_transitions entry's `exit` names the reason.",
             "enum": [
-              "kickoff",
-              "claim",
-              "explore",
-              "plan",
-              "implement",
-              "verify",
-              "challenge",
-              "review",
-              "security",
-              "integration"
+              "kickoff", "claim", "explore", "plan", "implement", "verify",
+              "challenge", "review", "security", "integration"
             ]
           },
           "entered_at": {
@@ -89,10 +81,7 @@
               },
               "findings": {
                 "type": "array",
-                "items": {
-                  "type": "string",
-                  "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$"
-                }
+                "items": { "type": "string", "pattern": "^(challenge|review|integration)-r[1-9][0-9]*-[a-z0-9-]+-[1-9][0-9]*$" }
               },
               "pre_cycle": {
                 "description": "Projection of a separately retained pre-cycle admission. The external no-clobber admission is authoritative and binds both this evidence's bytes and its required presence; the projection is deliberately not a mutable self-authentication chain. It may retain several findings fixed by one remediation push without inventing an integrator result or Codex cycle.",
@@ -101,87 +90,7 @@
                 "required": ["admission_digest", "findings"],
                 "properties": {
                   "admission_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-                  "findings": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "seq",
-                        "digest",
-                        "prev_digest",
-                        "finding_id",
-                        "original_priority",
-                        "adjudicated_priority",
-                        "source",
-                        "verification"
-                      ],
-                      "properties": {
-                        "seq": { "type": "integer", "minimum": 0 },
-                        "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-                        "prev_digest": { "type": "string", "pattern": "^(genesis|[0-9a-f]{64})$" },
-                        "finding_id": {
-                          "type": "string",
-                          "pattern": "^pre-cycle-[a-z0-9][a-z0-9-]*-[1-9][0-9]*$"
-                        },
-                        "original_priority": { "enum": ["P0", "P1"] },
-                        "adjudicated_priority": { "enum": ["P0", "P1"] },
-                        "source": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": [
-                            "comment_id",
-                            "author_actor_id",
-                            "created_at",
-                            "updated_at",
-                            "head",
-                            "body_digest"
-                          ],
-                          "properties": {
-                            "comment_id": { "type": "integer", "minimum": 1 },
-                            "author_actor_id": { "type": "integer", "minimum": 1 },
-                            "created_at": {
-                              "type": "string",
-                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-                            },
-                            "updated_at": {
-                              "type": "string",
-                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-                            },
-                            "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
-                            "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
-                          }
-                        },
-                        "verification": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": [
-                            "head",
-                            "reply_id",
-                            "author_actor_id",
-                            "created_at",
-                            "updated_at",
-                            "body_digest"
-                          ],
-                          "properties": {
-                            "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
-                            "reply_id": { "type": "integer", "minimum": 1 },
-                            "author_actor_id": { "type": "integer", "minimum": 1 },
-                            "created_at": {
-                              "type": "string",
-                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-                            },
-                            "updated_at": {
-                              "type": "string",
-                              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-                            },
-                            "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
-                          }
-                        }
-                      }
-                    }
-                  }
+                  "findings": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["seq", "digest", "prev_digest", "finding_id", "original_priority", "adjudicated_priority", "source", "verification"], "properties": { "seq": { "type": "integer", "minimum": 0 }, "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "prev_digest": { "type": "string", "pattern": "^(genesis|[0-9a-f]{64})$" }, "finding_id": { "type": "string", "pattern": "^pre-cycle-[a-z0-9][a-z0-9-]*-[1-9][0-9]*$" }, "original_priority": { "enum": ["P0", "P1"] }, "adjudicated_priority": { "enum": ["P0", "P1"] }, "source": { "type": "object", "additionalProperties": false, "required": ["comment_id", "author_actor_id", "created_at", "updated_at", "head", "body_digest"], "properties": { "comment_id": { "type": "integer", "minimum": 1 }, "author_actor_id": { "type": "integer", "minimum": 1 }, "created_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "updated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }, "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } } }, "verification": { "type": "object", "additionalProperties": false, "required": ["head", "reply_id", "author_actor_id", "created_at", "updated_at", "body_digest"], "properties": { "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" }, "reply_id": { "type": "integer", "minimum": 1 }, "author_actor_id": { "type": "integer", "minimum": 1 }, "created_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "updated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }, "body_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } } } } } }
                 }
               }
             }
@@ -219,10 +128,7 @@
         "required": ["digest", "at"],
         "properties": {
           "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "at": {
-            "type": "string",
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
-          }
+          "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }
         }
       }
     },
@@ -239,16 +145,8 @@
               "kind": { "const": "transition" },
               "stage": {
                 "enum": [
-                  "kickoff",
-                  "claim",
-                  "explore",
-                  "plan",
-                  "implement",
-                  "verify",
-                  "challenge",
-                  "review",
-                  "security",
-                  "integration"
+                  "kickoff", "claim", "explore", "plan", "implement", "verify",
+                  "challenge", "review", "security", "integration"
                 ]
               },
               "entered_at": {
@@ -310,6 +208,49 @@
             "type": "string",
             "minLength": 1,
             "pattern": "\\S"
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+          }
+        }
+      }
+    },
+    "upward_overrides": {
+      "description": "An attributable operator may request one extra pass after a converged challenge or review round, within the resolved cap. The writer records at most one active grant per stage and round. The grant blocks transitions and integration until its round is adjudicated or the operator withdraws it before a pass is receipted. Revocation preserves the original grant.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stage", "round", "actor", "instruction", "at"],
+        "properties": {
+          "stage": { "enum": ["challenge", "review"] },
+          "round": {
+            "description": "The extra round the override authorizes.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "actor": {
+            "description": "Who gave the override: the operator's login or another attributable identity.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "instruction": {
+            "description": "The operator's reason, verbatim.",
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "revocation": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["actor", "instruction", "at"],
+            "properties": {
+              "actor": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "instruction": { "type": "string", "minLength": 1, "pattern": "\\S" },
+              "at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" }
+            }
           },
           "at": {
             "type": "string",
@@ -395,16 +336,8 @@
               "stage": {
                 "description": "The same run-span stage list as stage_transitions[].stage above — an evidence comment is always posted for one of the run's own defined stages.",
                 "enum": [
-                  "kickoff",
-                  "claim",
-                  "explore",
-                  "plan",
-                  "implement",
-                  "verify",
-                  "challenge",
-                  "review",
-                  "security",
-                  "integration"
+                  "kickoff", "claim", "explore", "plan", "implement", "verify",
+                  "challenge", "review", "security", "integration"
                 ]
               },
               "destination": {
@@ -432,17 +365,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "seq",
-          "digest",
-          "prev_digest",
-          "id",
-          "author_actor_id",
-          "login",
-          "payload_digest",
-          "marker",
-          "registered_at"
-        ],
+        "required": ["seq", "digest", "prev_digest", "id", "author_actor_id", "login", "payload_digest", "marker", "registered_at"],
         "properties": {
           "seq": { "type": "integer", "minimum": 0 },
           "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
@@ -464,16 +387,8 @@
               "run_id": { "type": "string", "minLength": 1 },
               "stage": {
                 "enum": [
-                  "kickoff",
-                  "claim",
-                  "explore",
-                  "plan",
-                  "implement",
-                  "verify",
-                  "challenge",
-                  "review",
-                  "security",
-                  "integration"
+                  "kickoff", "claim", "explore", "plan", "implement", "verify",
+                  "challenge", "review", "security", "integration"
                 ]
               },
               "destination": { "enum": ["issue", "pr"] },
@@ -562,15 +477,7 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": [
-          "mechanism",
-          "stage",
-          "round",
-          "issue",
-          "milestone",
-          "finding_ids",
-          "split_at"
-        ],
+        "required": ["mechanism", "stage", "round", "issue", "milestone", "finding_ids", "split_at"],
         "properties": {
           "mechanism": {
             "description": "What was removed, named the way the exit computation's `split_candidate.mechanism` names it: the repository path the concentrated findings resolved to (rename-tracked), or a longer human name where one file does not capture it.",
@@ -644,7 +551,10 @@
             "pattern": "^(genesis|[0-9a-f]{64})$"
           },
           "kind": {
-            "enum": ["takeover", "promotion"]
+            "enum": [
+              "takeover",
+              "promotion"
+            ]
           },
           "slate": {
             "type": "string",
@@ -667,7 +577,10 @@
           "pr": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["number", "url"],
+            "required": [
+              "number",
+              "url"
+            ],
             "properties": {
               "number": {
                 "type": "integer",

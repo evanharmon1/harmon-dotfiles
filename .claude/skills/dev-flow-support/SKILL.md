@@ -71,7 +71,7 @@ per-file mutex and takes no slate lock.
 | `assets/lane-status.mjs` | lane workers | Atomic `set --file PATH --state STATE --stage STAGE --round N --head SHA --summary TEXT [--request-id ID] [--seq N]` writer. Derive PATH as `<record_directory>/lane-status-<attempt_nonce>.json` from the validated brief envelope. Starts seq at 1; advances exactly one, validates before rename, refuses concurrent writers. An existing invalid file fails closed. A crash may leave `PATH.lock`; the operator reconciles it before retrying. |
 | `assets/lib/stage-outcome.mjs` | stage primitives | Maps documented primitive exit codes to immutable `stage-outcome.v1` results and projects outcomes to lane-status states. |
 | `assets/validate-result-schemas.mjs` | review, integrate, orchestrate | Schema-check one brief, lane-status, result, adjudication, run, plan, or stage-outcome document, plus the receipt checks a raw schema cannot express. A strict integrator receipt supplies the retained run record; non-null Codex cycles also require checker state and checkout for live authentication, while a null cycle is checked against the retained policy without placeholder checker inputs. A required-Codex terminal CI failure remains a blocked diagnostic, not a completed immutable receipt. |
-| `assets/run-record.mjs` | orchestrate | The run-record writer: stage transitions, interventions (including `--kind prompt --decision approved\|denied --command TEXT [--answered-by orchestrator\|human]`, and a stable ruling snapshot and SHA-256), PR bindings, immutable role-pass receipts (including authenticated integrator evidence), the promotion record (written by whichever session owns integration and decides promotion), and `close` (outcome plus archiving the run's orchestrator files), each through candidate → `validate-result-schemas.mjs run` → rename → readback; `promote` and `close` retire the matching active pointer after validated readback, and `prune` inspects or removes valid terminal pointers; `dev-flow-monitor.sh cancel` records an operator-confirmed absent action on an ended run; also the slate lock both writers take, with audited operator recovery through `lock release --force --reason`. |
+| `assets/run-record.mjs` | orchestrate | The run-record writer: stage transitions, interventions (including `--kind prompt --decision approved\|denied --command TEXT [--answered-by orchestrator\|human]`, and a stable ruling snapshot and SHA-256), `integration-review-capture` and `settle-retained-review` (narrow owner recovery settling an unreceipted single-attempt clean terminal Codex cycle as spent history only on a current live lane/pointer after head movement, #1928), PR bindings, immutable role-pass receipts (including authenticated integrator evidence), the promotion record (written by whichever session owns integration and decides promotion), and `close` (outcome plus archiving the run's orchestrator files), each through candidate → `validate-result-schemas.mjs run` → rename → readback; `promote` and `close` retire the matching active pointer after validated readback, and `prune` inspects or removes valid terminal pointers; `dev-flow-monitor.sh cancel` records an operator-confirmed absent action on an ended run; also the slate lock both writers take, with audited operator recovery through `lock release --force --reason`, and the shared `resolveEvidenceDestination` helper that binds issue-evidence destinations from canonical `run-<issue>-<name>` IDs or the latest validated owner plan's single matching current/retained lane. |
 | `../review/assets/record-pass.sh` | review (owning orchestrator) | Chain role-envelope validation, pass receipt, stage ledger, verification-only exit, orchestrator-supplied adjudication and computed exit; forward the owner token to each shared-writer call without persisting it. |
 | `assets/advance-to-integration.sh` → `assets/advance-to-integration.mjs` | orchestrate, review (stage owner) | Chain a converged confidence stage into integration entry in one resumable command: re-run the exit engine on the captured head and require `action: advance` for it, transition to security, run the run policy's `pre_pr` gate (only exit 0 passes), adopt or publish the draft PR and verify `headRefOid` and `isDraft`, transition to integration, then `bind-pr`. It requests no review: its `stage-outcome.v1` result names `drive-codex-cycle.sh` in the `review_trigger` order, or no cycle when `codexRequired` is false. Its header documents usage, exits and resume rules. Every asset it loads resolves beside the copy that runs, so the copy that runs must itself be trusted — the owner's default-branch checkout, or a materialized merge-base copy — with `--repo-root` at the lane worktree, per `AGENTS.md` § Rigor and Strategy. |
 | `assets/plan-revise.mjs` | orchestrate | Write held-lock `genesis`, `add-issue` with lock-scope widening and resolved lane profile, dated `expand`, and `release`/`done` retirement decisions through candidate → validate → rename → canonical readback; compute intersections and refuse unresolved glob-aware collisions while preserving original fences. `base-move` retains its mechanical-only contract. Exports shared fence coverage helpers for lane provisioning. `bind-pr` (`--issue N --pr N`) records the delivery `issue.pr` binding on a live pre-handoff lane without changing `issue.verdict`, releasing the Working slot, or releasing the active claim. `handoff` (`--issue N --pr N --check-result FILE`) validates current passing handoff-check gate evidence (`status: "pass"`, `condition: "ready"\|"promoted"`, 40-hex `head`, `fingerprint`) against the live `OPEN` PR `headRefOid`, releases the branch's claim via `release-claim.sh` under the canonical `{repo, issue, branch}` key shared with `lifecycle-labels.sh` (`park`, `promote`, `close`), verifies both the issue and delivery PR have no surviving `claim:*`/`agent:*` markers, records `handed-off`, releases the Working slot, and retains the lane/profile for fix rounds while keeping its wave for prerequisite ordering, keeping overlaps and merge dependencies. The session stays idle until lane teardown after merge; `fix-request` and `reactivate` accept both retained handed-off lanes (admitting against Working capacity and restoring the claim) and live lanes with bound draft PRs (keeping the active claim and Working slot). Predecessors combine `merge_dependency` and `blocked_by` edges. Handed-off issues (never unhanded bound drafts) append to the tail of optional `merge_queue` once predecessors are done or queued, or wait unqueued while a predecessor is live and unqueued; `wave-release` likewise requires `done` or `handed-off` (bound PR). `handoff`, `done` and `release` also append waiting handed-off successors in dependency order, preserving the existing queue order. `queue-order --input FILE` takes `{ "issues": [N, ...] }`, a complete permutation of queued issues with PR bindings preserved; candidate validation refuses dependency inversions. `done` removes a handed-off issue from the queue and drops its overlaps. `base-move` ignores handed-off candidate paths; `--done N` removes merged queue entries and queues newly eligible handoffs. Otherwise it preserves the queue. |
@@ -341,15 +341,36 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    `tier-input.json` is `{"labels": [...], "authorized_labels": [...],
    "owner_type": "User" | "Organization",
    "fields": {"risk": …, "complexity": …}, "operator": {"rigor": …,
-   "strategy": …, "tiers": {…}}, "pin_provenance": {"marker_trusted": …,
-   "value_trusted": …}}`. Every key is optional, and an omitted
+   "orchestration_rigor": …, "strategy": …, "run": …, "tiers": {…}},
+   "pin_provenance": {"marker_trusted": …, "value_trusted": …},
+   "risk_at_start": {"value": …, "actor": …, "trusted": …},
+   "risk_accepted": …, "risk_decrease_confirmed": …}`. Every key is optional, and an omitted
    `authorized_labels` honors no execution-policy label. The document must be
    a JSON object. An unknown top-level key, an `operator` key other than
-   `rigor`, `strategy` and `tiers`, or a `fields` key other than `risk` and
-   `complexity`, is a usage error (exit 2), never silently ignored. So is a
+   `rigor`, `orchestration_rigor`, `strategy`, `run` and `tiers`, or a
+   `fields` key other than `risk` and `complexity`, is a usage error (exit 2),
+   never silently ignored. So is a
    missing `owner_type` on an issue carrying a `risk:*`/`complexity:*` label
    or a set field (its storage is then unknown), an `owner_type` other than
    `User` or `Organization`, and any `fields` key with `owner_type` `User`.
+
+   `risk_at_start`, `risk_accepted`, `risk_decrease_confirmed` and
+   `operator.orchestration_rigor` are schema v3 inputs (harmon-devkit#2262).
+   Against any other policy they are a usage error.
+   - `risk_at_start` is the issue's Risk when the orchestration started, read
+     from the issue's history: a Risk value, or `none` when it had none. It
+     carries the login that set it and whether that actor is trusted.
+   - `risk_accepted` is the highest raise this orchestration already applied,
+     beside `risk_at_start`. A later fall below it is a decrease.
+   - `risk_decrease_confirmed` is the Risk the maintainer confirmed a decrease
+     to, or `none` for a removed Risk. It applies only when it names the
+     current Risk.
+   - `operator.orchestration_rigor` is the operator's rigor for the whole
+     orchestration. `operator.rigor`, the rigor for this issue, outranks it.
+
+   Without `risk_at_start` the reader reports the start value missing,
+   because it cannot then detect a decrease since the start.
+
    **Label conflicts are settled here, before the reader runs.**
    - `tier:pinned` with more than one unqualified `tier:<value>` is an
      ambiguous pin. No pinned Tier is passed, a `pin-ambiguous` warning names
@@ -373,7 +394,7 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
      value), the derived Tier is indeterminate, never guessed.
    - Ambiguity is counted over the **raw** labels: a malformed value still
      makes its family ambiguous, and is never forwarded.
-4. **Disclose.** `node "$support_dir/tier-inputs.mjs" disclose --inputs
+4. **Disclose** (a schema v2 policy). `node "$support_dir/tier-inputs.mjs" disclose --inputs
    "$tier_tmp/tier-translation.json" --resolved "$tier_tmp/resolved.json"`
    prints one PR-body line per
    item. The first is the selections line: rigor and strategy as the reader
@@ -390,6 +411,11 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    or off-ladder value), named once, as rejected, with the reader's reason;
    and every other warning. Carry those lines into
    the PR body's policy disclosure verbatim.
+
+   `disclose` reads a schema v2 resolution only; on a schema v3 result,
+   which has no `roles`, it exits 2. Against a v3 policy, read the rigor
+   and its source and scope from `run.rigor`, and the Risk from `run.risk`.
+   Take the disclosures from `exceptions` and `warnings`.
 
 **A policy without `[tier.matrix]`** has no derived-Tier rung, and a
 classified issue's `issue_tier.status` is `indeterminate`. Whether that stops

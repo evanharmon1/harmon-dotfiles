@@ -35,7 +35,24 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/run-record.XXXXXX")"
 tmp="$(cd "$tmp" && pwd -P)"
 gate_document="$tmp/readiness-pass.json"
 printf '%s\n' '{"status":"pass","condition":"ready","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","fingerprint":"fp"}' >"$gate_document"
-trap 'rm -rf "$tmp"' EXIT
+# Background helpers (pointer-lock holders, racers, activators) start inside
+# subshells, so they register their pids in a file: a failed assertion before
+# a helper is released then cannot leak it (or its children) past the run. On
+# success every helper has already been waited for, so nothing is killed.
+track_background() { printf '%s\n' "$1" >>"$tmp/background.pids"; }
+kill_tree() {
+    local child
+    for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+    kill "$1" 2>/dev/null || true
+}
+cleanup() {
+    local status=$? pid
+    if [ "$status" -ne 0 ] && [ -f "$tmp/background.pids" ]; then
+        while IFS= read -r pid; do kill_tree "$pid"; done <"$tmp/background.pids"
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 source_root="$(git -C "$asset_dir" rev-parse --show-toplevel)"
 # Execute tools from a current, isolated Git root, independent of the outer branch.
@@ -756,6 +773,34 @@ expect_refused "promotion over an unsettled deferred finding" "has no settlement
 cmp -s "$state/runs/run-c/run.json" "$tmp/before-unsettled-promotion.json" ||
     fail "a refused promotion over an unsettled finding changed the canonical record"
 pass "a promotion over an unsettled deferred finding is refused with a byte-identical canonical record"
+
+# harmon-devkit#2432: a new P2 `file` adjudication names its follow-up issue.
+# The writer's check runs before any pass lookup, so run-c (in integration,
+# with no integration pass) refuses the referenced document only further on.
+# p2_file_case LABEL REFERENCE EXPECTED — REFERENCE is a jq value or null.
+p2_file_case() {
+    jq -n --argjson reference "$2" '{schema:2,run_id:"run-c",stage:"integration",round:1,
+      reviewed_head:("a"*40),adjudications:[{finding_id:"integration-r1-codex-cloud-1",reviewer_priority:null,
+      adjudicated_priority:"P2",disposition:"file",reason:"filed for later",evidence:"e",override:null}
+      + (if $reference == null then {} else {reference:$reference} end)]}' >"$tmp/p2-file-adjudication.json"
+    expect_refused "$1" "$3" rr alice adjudicate --run-id run-c --file "$tmp/p2-file-adjudication.json"
+    [ ! -e "$state/runs/run-c/adjudications/integration-r1.json" ] || fail "$1: an adjudication was published"
+}
+p2_file_case "P2 file without a reference" null "a P2 adjudicated file must name its follow-up issue"
+p2_file_case "P2 file with a comment reference" '{"type":"comment_id","value":"7"}' "a P2 adjudicated file must name its follow-up issue"
+p2_file_case "P2 file naming its issue" '{"type":"issue_number","value":"12"}' "has no receipted pass to adjudicate"
+jq 'del(.adjudications[0].reference)' "$tmp/p2-file-adjudication.json" >"$tmp/p2-file-retained.json"
+node "$asset_dir/validate-result-schemas.mjs" adjudication "$tmp/p2-file-retained.json" >/dev/null ||
+    fail "a retained P2 file record without a reference no longer validates"
+# A retained (already published) unreferenced record replays through
+# adjudicate as the byte-identical no-op it always was.
+cp "$tmp/p2-file-retained.json" "$state/runs/run-c/adjudications/integration-r1.json"
+rr alice adjudicate --run-id run-c --file "$tmp/p2-file-retained.json" >/dev/null ||
+    fail "a byte-identical replay of a retained unreferenced P2 file was refused"
+cmp -s "$tmp/p2-file-retained.json" "$state/runs/run-c/adjudications/integration-r1.json" ||
+    fail "replaying a retained adjudication changed it"
+rm "$state/runs/run-c/adjudications/integration-r1.json"
+pass "a new P2 file adjudication must name its follow-up issue; a retained record without one still validates"
 cp "$run" "$tmp/before-promotion.json"
 expect_refused "promotion before PR binding" "before PR binding #42" \
     rr alice promote --run-id run-a --head "$head_sha" --fingerprint fp --gate "$gate_document" --at 2026-01-01T00:04:30Z
@@ -1174,6 +1219,89 @@ rf --stage integration --exit fixed --at 2026-01-01T00:08:00Z \
 (cd "$repo" && node "$writer" lock release --slate s13 --session alice --owner-token "$(token_for s13)") >/dev/null
 pass "a remediation push is recorded on the integration re-entry, and refused anywhere else"
 
+# Start just before the omitted transition, then replay its historical result.
+recovery_id=run-integration-recovered-reentry-accepted
+recovery_fixture="$tool_root/ai/schemas/fixtures/exit/integration-recovered-reentry-accepted/run"
+recovery_dir="$state/runs/$recovery_id"
+new_run "$recovery_id"
+write_plan s-recovery "2458:$recovery_id"
+acquire s-recovery alice
+recovery_write() {
+    (cd "$repo" && RUN_RECORD_OWNER_TOKEN="${recovery_token:-$(token_for s-recovery)}" node "$writer" "$@" \
+        --slate s-recovery --session alice --run-id "$recovery_id")
+}
+printf '{"branch":"main"}\n' >"$recovery_dir/branch.json"
+recovery_head="$(git -C "$repo" rev-parse main)"
+mkdir -p "$recovery_dir/passes"
+jq '.interventions = [] | .stage_transitions |= .[:-1] | del(.stage_transitions[-1].exit) | .receipts |= .[:-2]' \
+    "$recovery_fixture/run.json" >"$tmp/before-return.json"
+cp "$tmp/before-return.json" "$recovery_dir/run.json"
+for reviewed_head in 0101010101010101010101010101010101010101 "$recovery_head"; do
+    jq --arg head "$reviewed_head" '(.head, .payload.codex_cycle.head, .payload.codex_cycle.accepted.reviewed_commit) = $head' \
+        "$recovery_fixture/passes/integration-r1-integrator.json" >"$recovery_dir/passes/integration-r1-integrator.json"
+    expect_refused "bare re-entry after review" "$recovery_head" recovery_write transition --stage integration --exit fixed
+    expect_refused "missing flags" "--remediation-head and --remediation-findings" recovery_write transition --stage integration --exit fixed
+    cmp "$tmp/before-return.json" "$recovery_dir/run.json" || fail "bare return modified history"
+done
+pass "a reviewed loop refuses a bare re-entry on both changed and unchanged heads"
+
+cp -R "$recovery_fixture/." "$recovery_dir/"
+jq '.interventions = []' "$recovery_fixture/run.json" >"$tmp/missing.json"
+cp "$tmp/missing.json" "$recovery_dir/run.json"
+recovery_fix=0202020202020202020202020202020202020202
+recovery_finding=integration-r1-codex-cloud-1
+recover_loop() {
+    recovery_write recover-remediation --transition-index "$1" --remediation-head "$2" \
+        --remediation-findings "$3" --at 2026-10-08T00:11:00Z
+}
+recovery_token=wrong expect_refused "non-owner repair" "owner token does not match" recover_loop 7 "$recovery_fix" "$recovery_finding"
+expect_refused "ordinary note cannot bypass recovery" "use recover-remediation" recovery_write intervention --kind other \
+    --note "$(jq -r '.interventions[0].note' "$recovery_fixture/run.json")"
+for bad_repair in \
+    "5|$recovery_fix|$recovery_finding|re-entry index" \
+    "7|$recovery_head|$recovery_finding|head must match" \
+    "7|$recovery_fix|integration-r2-codex-cloud-1|finding ids" \
+    "7|$recovery_fix|$recovery_finding,$recovery_finding|finding ids" \
+    "7|$recovery_fix||finding ids"; do
+    IFS='|' read -r index head ids reason <<<"$bad_repair"
+    expect_refused "bad repair $bad_repair" "$reason" recover_loop "$index" "$head" "$ids"
+done
+cmp "$tmp/missing.json" "$recovery_dir/run.json" || fail "refused recovery changed history"
+recover_loop 7 "$recovery_fix" "$recovery_finding" >/dev/null
+expect_refused "duplicate repair" "re-entry index" recover_loop 7 "$recovery_fix" "$recovery_finding"
+jq -e --slurpfile expected "$recovery_fixture/run.json" '. == $expected[0]' "$recovery_dir/run.json" >/dev/null ||
+    fail "recovery must append only the intervention pinned by the exit fixture"
+
+# A full verification loop returns from security instead of directly from implement.
+jq '[
+    {stage:"verify",entered_at:"2026-10-08T00:07:00Z"},
+    {stage:"security",entered_at:"2026-10-08T00:07:30Z"}
+] as $path |
+    .stage_transitions |= (.[:-1] + ($path | map(. + {exit:"done"})) + .[-1:]) |
+    .receipts |= (.[:-2] + ($path | map(. + {kind:"transition"})) + .[-2:])' \
+    "$tmp/missing.json" >"$tmp/security-return.json"
+jq '.stage_transitions |= .[:-1] | del(.stage_transitions[-1].exit) | .receipts |= .[:-2]' \
+    "$tmp/security-return.json" >"$recovery_dir/run.json"
+expect_refused "bare return through security" "$recovery_head" recovery_write transition --stage integration --exit fixed
+cp "$tmp/security-return.json" "$recovery_dir/run.json"
+# A fix-only subset must not hide other code changes in the same round.
+jq '.payload.findings += [
+    {id:"integration-r1-codex-cloud-2",body:"restructure",source_id:"9011"},
+    {id:"integration-r1-codex-cloud-3",body:"delete",source_id:"9012"}
+]' "$recovery_fixture/passes/integration-r1-integrator.json" >"$recovery_dir/passes/integration-r1-integrator.json"
+jq '.adjudications += [
+    (.adjudications[0] + {finding_id:"integration-r1-codex-cloud-2",disposition:"restructure"}),
+    (.adjudications[0] + {finding_id:"integration-r1-codex-cloud-3",disposition:"delete"})
+]' "$recovery_fixture/adjudications/integration-r1.json" >"$recovery_dir/adjudications/integration-r1.json"
+expect_refused "incomplete mixed round" "finding ids" recover_loop 9 "$recovery_fix" "$recovery_finding"
+recover_loop 9 "$recovery_fix" "$recovery_finding,integration-r1-codex-cloud-2,integration-r1-codex-cloud-3" >/dev/null
+jq -e --slurpfile original "$tmp/security-return.json" '(.interventions = []) == $original[0] and
+    (.interventions[0].note | split(" v1 ")[1] | fromjson | .index == 9)' "$recovery_dir/run.json" >/dev/null ||
+    fail "recovery through security must bind the original integration return"
+pass "a return through security requires a record and recovers all fix, restructure and delete IDs"
+(cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-recovery)" node "$writer" lock release --slate s-recovery --session alice) >/dev/null
+pass "owner recovery proves position, reviewed head and fix IDs without changing the original loop"
+
 # Integration results use the same immutable writer as confidence passes, but
 # their coordinates are payload.integration_round plus the stable integrator
 # producer name.  This covers a recovery where a producer and an empty
@@ -1358,6 +1486,8 @@ case "$*" in
     fi ;;
   *'pr view 493 --repo example/repo --json baseRefOid --jq .baseRefOid'*)
     printf '%s\n' "${CAPTURE_BASE:?}" ;;
+  *'pr view 493 --repo example/repo --json state,isDraft,headRefOid,headRefName'*)
+    printf '{"state":"%s","isDraft":%s,"headRefOid":"%s","headRefName":"%s"}\n' "${CAPTURE_PR_STATE:-OPEN}" "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" "${CAPTURE_BRANCH:-fixture-run-integrator}" ;;
   *'pr view 493 --repo example/repo --json state,isDraft,headRefOid'*)
     printf '{"state":"%s","isDraft":%s,"headRefOid":"%s"}\n' "${CAPTURE_PR_STATE:-OPEN}" "${CAPTURE_DRAFT:-true}" "${CAPTURE_HEAD:?}" ;;
   *'pr view 493 --repo example/repo --json headRefOid,state'*)
@@ -2358,6 +2488,16 @@ for spent_case in 1:clean 2:clean 1:findings; do
           reason:"fixture finding adjudicated independently",evidence:"exact owner-captured finding retained",override:null}]' \
             "$tmp/spent-replacement-adjudication.json" >"$tmp/spent-findings-adjudication.json"
         mv "$tmp/spent-findings-adjudication.json" "$tmp/spent-replacement-adjudication.json"
+        # harmon-devkit#2432: against this receipted findings round, a P2
+        # `file` that names its follow-up issue publishes. adjudicate writes
+        # no run.json state, so the file is withdrawn before the case goes on.
+        jq '.adjudications[0] += {disposition:"file",reference:{type:"issue_number",value:"12",priority_ai:"p2"}}' \
+            "$tmp/spent-replacement-adjudication.json" >"$tmp/spent-filed-adjudication.json"
+        rem_write adjudicate --file "$tmp/spent-filed-adjudication.json" >/dev/null ||
+            fail "a referenced P2 file adjudication did not publish"
+        cmp -s "$tmp/spent-filed-adjudication.json" "$rem_dir/adjudications/integration-r1.json" ||
+            fail "the referenced P2 file adjudication was not published byte-identically"
+        rm "$rem_dir/adjudications/integration-r1.json"
     fi
     rem_write adjudicate --file "$tmp/spent-replacement-adjudication.json" >/dev/null
     node --input-type=module -e '
@@ -2380,6 +2520,318 @@ for spent_case in 1:clean 2:clean 1:findings; do
     rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
     pass "settled attempt $spent_case retains spend and reaches replacement receipt and normal exit"
 done
+# harmon-devkit#1928: sanctioned owner recovery (`settle-retained-review`) for a
+# live, unhanded-off integration run whose single-attempt clean, terminal Codex
+# review was retained (reserve + terminal attach) before the PR head moved
+# without an admitted receipt. Accounts for that exact cycle as spent history
+# only; never backfills a pass/receipt, never resets spend, never grants carry
+# or exemption, and requires a current live plan lane + valid active pointer.
+rtr_plan_file="$state/slates/s-remediation/plan.json"
+cp "$rtr_plan_file" "$tmp/rtr-orig-plan.json"
+rtr_pointer="$("$monitor" active-path --branch "$integration_branch" --repo-root "$repo")"
+rtr_pointer_existed=0
+if [ -f "$rtr_pointer" ]; then
+    rtr_pointer_existed=1
+    cp "$rtr_pointer" "$tmp/rtr-orig-pointer.json"
+fi
+rtr_write_plan() {
+    local mode="$1"
+    PLAN_FILE="$rtr_plan_file" PLAN_WRITER="$writer" PLAN_BRANCH="$integration_branch" PLAN_MODE="$mode" \
+        node --input-type=module -e '
+          import { writeFileSync } from "node:fs"
+          const { chainDigest } = await import(process.env.PLAN_WRITER)
+          const policy = {
+            rigor: "deep", rigor_source: "default",
+            caps: { challenge: 1, review: 1, integration: 5, remediation: 5, min_rounds: 1, wall_clock_min: 60 },
+            breadth: { max_agent_runs: 20, max_parallel_agents: 1 },
+            strategy: "plan", strategy_source: "default",
+            role_tiers: { orchestrator: "apex", implementer: "frontier", challenger: "apex", reviewer: "frontier", integrator: "economy" },
+            operator_pins: [],
+          }
+          const mkPlan = (runId, branch) => ({
+            base_sha: "a".repeat(40), policy,
+            dispatcher: { kind: "interactive", parallel_cap: 1, foreman_max_parallel: null },
+            issues: [{ number: 181043, title: "Issue 181043", url: "https://example.test/issues/181043",
+              verdict: "valid", candidate_files: ["f/181043.txt"], blocked_by: [] }],
+            overlaps: [],
+            waves: [{ number: 1, issues: [181043] }],
+            lanes: [{ lane: "l181043", issue: 181043, wave: 1, branch, run_id: runId,
+              fence: [{ path: "f/181043.txt" }], expansions: [] }],
+          })
+          const r0 = { seq: 0, at: "2026-01-01T00:00:00Z", reason: "fixture current plan",
+            plan: mkPlan("run-remediation", process.env.PLAN_BRANCH) }
+          const rev0 = { ...r0, prev_digest: "genesis", digest: chainDigest(r0, "genesis") }
+          const revisions = [rev0]
+          if (process.env.PLAN_MODE === "historical-lane") {
+            const r1 = { seq: 1, at: "2026-01-01T00:01:00Z", reason: "superseded lane",
+              plan: mkPlan("run-remediation-v2", process.env.PLAN_BRANCH) }
+            revisions.push({ ...r1, prev_digest: rev0.digest, digest: chainDigest(r1, rev0.digest) })
+          }
+          writeFileSync(process.env.PLAN_FILE, `${JSON.stringify({ schema: 1, slate_id: "s-remediation", revisions }, null, 2)}\n`)
+        '
+}
+rtr_write_plan current
+mkdir -p "$(dirname "$rtr_pointer")"
+jq -n --arg run run-remediation --arg branch "$integration_branch" --arg reg "$(git -C "$repo" rev-parse HEAD)" \
+    '{version: 1, run_id: $run, branch: $branch, generation: 1, registry_revision: $reg}' >"$rtr_pointer"
+cp "$rtr_pointer" "$tmp/rtr-valid-pointer.json"
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+rm -f "${rem_state%.json}.spend.json"
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses reserve-only frontier" "unattached reservation" \
+    rem_write settle-retained-review --reason 'reserve only' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Nonterminal attach frontier must be refused.
+jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:00Z >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses nonterminal attach" "not a clean, terminal single-attempt Codex" \
+    rem_write settle-retained-review --reason 'nonterminal attach' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Multi-attempt (attempt 2) clean terminal Codex attach must be refused.
+rtr_a1_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$rem_dir/rulings/$rtr_a1_digest" >"$rem_state"
+CAPTURE_NOW=2026-10-01T00:19:00Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_old_head" --attempt 2 --run-id run-remediation --timeout-min 10 --finder codex-cloud --record "$rem_dir" >/dev/null
+rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:19:30Z >/dev/null
+jq '.phase="attached" | .trigger_comment_id="201"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:22:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:22:30Z >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses multi-attempt (attempt 2) attach" "single-attempt (attempt 1)" \
+    rem_write settle-retained-review --reason 'attempt 2 unsupported' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Findings attach frontier must be refused.
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_CUSTOM=1 CAPTURE_CODEX_SETTLEMENT=1 CAPTURE_CUSTOM_ACTOR=199175422 \
+    CAPTURE_CUSTOM_AT=2026-10-01T00:08:00Z CAPTURE_REACTION_AT=2026-10-01T00:08:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:30Z >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses findings attach" "recorded findings" \
+    rem_write settle-retained-review --reason 'findings attach' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+# Capture a real single-attempt clean terminal Codex attach on spent_old_head (no receipt).
+cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
+cp "$tmp/rem-reserve-state.json" "$rem_state"
+jq '.phase="attached" | .trigger_comment_id="200"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:08:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:08:30Z >/dev/null
+rtr_clean_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$rem_dir/rulings/$rtr_clean_digest" >"$rem_state"
+cp "$rem_dir/run.json" "$tmp/rtr-clean-attached.json"
+cp "$rem_state" "$tmp/rtr-clean-state.json"
+# Refusals on absent or stale active pointer / current plan bindings.
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+rm -f "$rtr_pointer"
+expect_refused "settle-retained-review refuses absent active pointer" "no active run pointer" \
+    rem_write settle-retained-review --reason 'missing pointer' --at 2026-10-01T00:24:00Z
+jq '.run_id="other-run"' "$tmp/rtr-valid-pointer.json" >"$rtr_pointer"
+expect_refused "settle-retained-review refuses stale active pointer run_id" "active pointer is invalid or stale" \
+    rem_write settle-retained-review --reason 'stale pointer run' --at 2026-10-01T00:24:00Z
+jq '.branch="other-branch"' "$tmp/rtr-valid-pointer.json" >"$rtr_pointer"
+expect_refused "settle-retained-review refuses stale active pointer branch" "active pointer is invalid or stale" \
+    rem_write settle-retained-review --reason 'stale pointer branch' --at 2026-10-01T00:24:00Z
+jq '.generation=0' "$tmp/rtr-valid-pointer.json" >"$rtr_pointer"
+expect_refused "settle-retained-review refuses invalid active pointer generation" "active pointer is invalid or stale" \
+    rem_write settle-retained-review --reason 'invalid pointer generation' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-valid-pointer.json" "$rtr_pointer"
+mv "$rtr_plan_file" "$tmp/rtr-current-plan.json"
+expect_refused "settle-retained-review refuses absent slate plan" "current validated plan" \
+    rem_write settle-retained-review --reason 'missing plan' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-orig-plan.json" "$rtr_plan_file"
+expect_refused "settle-retained-review refuses stale plan lane branch" "binds branch" \
+    rem_write settle-retained-review --reason 'stale plan branch' --at 2026-10-01T00:24:00Z
+rtr_write_plan historical-lane
+expect_refused "settle-retained-review refuses historical-only lane not in latest plan" "current live lane" \
+    rem_write settle-retained-review --reason 'historical lane only' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-current-plan.json" "$rtr_plan_file"
+# Refusals on the retained clean attach before/after head move.
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+expect_refused "settle-retained-review refuses when branch has not moved" "still at retained reviewed head" \
+    rem_write settle-retained-review --reason 'branch unmoved' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_usage "settle-retained-review requires --reason" "--reason is required" \
+    rem_write settle-retained-review --at 2026-10-01T00:24:00Z
+expect_usage "settle-retained-review refuses blank --reason" "--reason is required" \
+    rem_write settle-retained-review --reason '   ' --at 2026-10-01T00:24:00Z
+expect_refused "settle-retained-review requires valid slate owner token" "owner token does not match" \
+    rem_write settle-retained-review --owner-token wrong-token --reason 'bad token' --at 2026-10-01T00:24:00Z
+expect_refused "settle-retained-review refuses wrong parent digest" "does not match the current Codex retained frontier" \
+    rem_write settle-retained-review --reason 'wrong parent' --parent-authority-digest "0000000000000000000000000000000000000000000000000000000000000000" --at 2026-10-01T00:24:00Z
+CAPTURE_DRAFT=false expect_refused "settle-retained-review refuses non-draft PR" "must be an open draft" \
+    rem_write settle-retained-review --reason 'promoted pr' --at 2026-10-01T00:24:00Z
+for rtr_pr_state in CLOSED MERGED; do
+    CAPTURE_PR_STATE="$rtr_pr_state" expect_refused "settle-retained-review refuses $rtr_pr_state PR" "must be an open draft" \
+        rem_write settle-retained-review --reason 'closed pr' --at 2026-10-01T00:24:00Z
+done
+CAPTURE_BRANCH=other-branch expect_refused "settle-retained-review refuses wrong PR headRefName" "does not match bound branch" \
+    rem_write settle-retained-review --reason 'wrong branch' --at 2026-10-01T00:24:00Z
+integration_head="$spent_old_head"
+expect_refused "settle-retained-review refuses live PR still on retained head" "still on retained reviewed head" \
+    rem_write settle-retained-review --reason 'live pr unmoved' --at 2026-10-01T00:24:00Z
+integration_head="$spent_new_head"
+rtr_other_head="$(printf 'unsynced local head\n' | git -C "$repo" commit-tree "$spent_new_head^{tree}" -p "$spent_new_head")"
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$rtr_other_head" "$spent_new_head"
+expect_refused "settle-retained-review refuses unsynced local branch" "does not match live PR" \
+    rem_write settle-retained-review --reason 'local unsynced' --at 2026-10-01T00:24:00Z
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$rtr_other_head"
+# Closed run must be refused (restore valid pointer after close retires it).
+rem_write close --outcome escalated --exit stuck --at 2026-10-01T00:23:00Z >/dev/null
+cp "$tmp/rtr-valid-pointer.json" "$rtr_pointer"
+expect_refused "settle-retained-review refuses closed run" "live, unpromoted run" \
+    rem_write settle-retained-review --reason 'closed run' --at 2026-10-01T00:24:00Z
+cp "$tmp/rtr-clean-attached.json" "$rem_dir/run.json"
+# Already-receipted cycle must be refused.
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+jq --arg head "$spent_old_head" '.run.run_id="run-remediation" | .head=$head | .produced_at="2026-10-01T00:09:00Z" |
+  .payload.settled_at=.produced_at | .payload.integration_round=1 |
+  .payload.codex_cycle={head:$head,cycle:1,charged:1,exempt:0,attempt:1,trigger_comment_id:"200",exit_code:0,
+    accepted:{surface:"reaction",id:"901",reviewed_commit:$head}}' "$integration_pass" >"$tmp/rtr-already-receipted-pass.json"
+CAPTURE_CLEAN=1 CAPTURE_REACTION_AT=2026-10-01T00:08:00Z \
+    rem_write receipt --pass "$tmp/rtr-already-receipted-pass.json" --codex-state "$rem_state" --codex-repo-dir "$repo" >/dev/null
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_new_head" "$spent_old_head"
+integration_head="$spent_new_head"
+expect_refused "settle-retained-review refuses already-receipted cycle" "already has an admitted receipt" \
+    rem_write settle-retained-review --reason 'already receipted' --at 2026-10-01T00:24:00Z
+rm -f "$rem_dir/passes/integration-r1-integrator.json"
+pass "settle-retained-review fails closed on multi-attempt, absent/stale bindings, nonterminal, findings, unmoved, non-draft, closed, and receipted evidence"
+# End-to-end single-attempt (attempt 1) recovery path: settle -> block carry ->
+# preserve spend -> force fresh charged cycle 2 -> receipt -> handoff readiness.
+rm -f "${rem_state%.json}.spend.json" "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
+cp "$tmp/rtr-clean-attached.json" "$rem_dir/run.json"
+cp "$tmp/rtr-clean-state.json" "$rem_state"
+rtr_frontier_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+rtr_receipts_before="$(jq '.receipts | length' "$rem_dir/run.json")"
+# Before recovery, reserve --record and remediation both block on the unreceipted terminal review.
+expect_refused "unrecovered attempt 1 blocks remediation" "integration-receipt-required" rem_transition
+if CAPTURE_NOW=2026-10-01T00:23:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+    --record "$rem_dir" --integration-cap 5 >"$tmp/rtr-pre-reserve.out" 2>&1; then
+    fail "reserve succeeded before settle-retained-review"
+fi
+grep -qF 'prior terminal review must be receipted' "$tmp/rtr-pre-reserve.out" ||
+    fail "pre-recovery reserve refusal did not name receipt requirement: $(cat "$tmp/rtr-pre-reserve.out")"
+# Run sanctioned owner recovery.
+rem_write settle-retained-review --reason "signed base merge advanced PR head before receipt" \
+    --parent-authority-digest "$rtr_frontier_digest" --at 2026-10-01T00:24:00Z >/dev/null
+[ "$(jq '.receipts | length' "$rem_dir/run.json")" -eq "$rtr_receipts_before" ] ||
+    fail "settle-retained-review fabricated a receipt"
+rtr_settle_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq -e --arg head "$spent_new_head" --arg old "$spent_old_head" \
+    '.kind == "settle" and .snapshot.settlement_kind == "retained-terminal-review" and
+     .snapshot.phase == "spent" and .snapshot.head == $old and .snapshot.settlement_head == $head and
+     .snapshot.attempt == 1 and .snapshot.charged_cycles == 1 and .snapshot.exempt_cycles == 0' \
+    "$rem_dir/rulings/$rtr_settle_digest" >/dev/null ||
+    fail "retained settlement ruling did not record exact spent history"
+# Replay of settle-retained-review refuses (already settled).
+expect_refused "replaying settle-retained-review refuses" "already settled" \
+    rem_write settle-retained-review --reason 'duplicate settlement' --at 2026-10-01T00:24:05Z
+# Remediation transition is now unblocked without fabricating a pass.
+cp "$rem_dir/run.json" "$tmp/rtr-post-settle.json"
+rem_transition >/dev/null
+cp "$tmp/rtr-post-settle.json" "$rem_dir/run.json"
+# Even though spent_new_head has an identical tree to spent_old_head, carry MUST refuse (exit 17)
+# both with --record and when auto-discovering the run record via --repo-dir.
+rtr_carry_rc=0
+rtr_carry_out="$(spent_checker carry --state "$rem_state" --head "$spent_new_head" --run-id run-remediation --record "$rem_dir" --repo-dir "$repo" 2>&1)" || rtr_carry_rc=$?
+[ "$rtr_carry_rc" -eq 17 ] || fail "carry after settled review (--record) expected exit 17, got $rtr_carry_rc: $rtr_carry_out"
+grep -qF 'settled as spent history' <<<"$rtr_carry_out" || fail "carry (--record) exited 17 for unexpected reason: $rtr_carry_out"
+rtr_carry_rc=0
+rtr_carry_out="$(spent_checker carry --state "$rem_state" --head "$spent_new_head" --run-id run-remediation --repo-dir "$repo" 2>&1)" || rtr_carry_rc=$?
+[ "$rtr_carry_rc" -eq 17 ] || fail "carry after settled review (auto-discovered) expected exit 17, got $rtr_carry_rc: $rtr_carry_out"
+grep -qF 'settled as spent history' <<<"$rtr_carry_out" || fail "carry (auto-discovered) exited 17 for unexpected reason: $rtr_carry_out"
+# A stale pre-verdict checker copy cannot retry a settled cycle even if the
+# provider reports the original head again and --record is omitted.
+jq 'del(.last_reviewed_head, .last_reviewed_verdict)' "$rem_state" >"$tmp/rtr-stale-retry.json"
+if rtr_retry_out="$(integration_head="$spent_old_head" CAPTURE_NOW=2026-10-01T00:24:30Z \
+    spent_checker reserve --state "$tmp/rtr-stale-retry.json" --repo example/repo --pr 493 \
+    --head "$spent_old_head" --attempt 2 --run-id run-remediation --timeout-min 10 \
+    --finder codex-cloud --repo-dir "$repo" 2>&1)"; then
+    fail "retry reused an auto-discovered settled review"
+fi
+grep -qF 'this review cycle was settled as spent history' <<<"$rtr_retry_out" ||
+    fail "auto-discovered retry refused for unexpected reason: $rtr_retry_out"
+# Cap enforcement remains intact: cycle 1 is spent, so --integration-cap 1 refuses cycle 2.
+if CAPTURE_NOW=2026-10-01T00:24:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+    --record "$rem_dir" --integration-cap 1 --integration-exempt-cap 1 >"$tmp/rtr-cap1-reserve.out" 2>&1; then
+    fail "reserve allowed cycle 2 under cap 1 after retained settlement"
+fi
+# Reserve fresh cycle 2 under cap 5 (even with exempt cap 5): MUST be charged, NEVER exempt.
+CAPTURE_NOW=2026-10-01T00:24:30Z spent_checker reserve --state "$rem_state" --repo example/repo --pr 493 \
+    --head "$spent_new_head" --attempt 1 --run-id run-remediation --timeout-min 10 --finder codex-cloud \
+    --record "$rem_dir" --integration-cap 5 --integration-exempt-cap 5 >/dev/null
+jq -e --arg head "$spent_new_head" \
+    '.head == $head and .phase == "reserved" and .charged_cycles == 2 and .exempt_cycles == 0 and .attempt == 1' \
+    "$rem_state" >/dev/null ||
+    fail "cycle 2 after retained settlement did not charge properly: $(cat "$rem_state")"
+rem_write integration-review-capture --state "$rem_state" --authority-kind reserve --at 2026-10-01T00:24:35Z >/dev/null
+jq '.phase="attached" | .trigger_comment_id="202"' "$rem_state" >"$rem_state.next"
+mv "$rem_state.next" "$rem_state"
+CAPTURE_CLEAN=1 CAPTURE_TRIGGER_AT=2026-10-01T00:24:45Z CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    rem_write integration-review-capture --state "$rem_state" --authority-kind attach --at 2026-10-01T00:25:30Z >/dev/null
+rtr_c2_digest="$(jq -r '.interventions[-1].note' "$rem_dir/run.json" | sed -E 's/.*sha256=([0-9a-f]{64}).*/\1/')"
+jq '.snapshot' "$rem_dir/rulings/$rtr_c2_digest" >"$rem_state"
+jq --arg head "$spent_new_head" '.run.run_id="run-remediation" | .head=$head | .produced_at="2026-10-01T00:35:00Z" |
+  .payload.settled_at=.produced_at | .payload.integration_round=1 |
+  .payload.codex_cycle={head:$head,cycle:2,charged:2,exempt:0,attempt:1,trigger_comment_id:"202",exit_code:0,
+    accepted:{surface:"reaction",id:"901",reviewed_commit:$head}}' "$integration_pass" >"$tmp/rtr-c2-pass.json"
+CAPTURE_CLEAN=1 CAPTURE_TRIGGER_AT=2026-10-01T00:24:45Z CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    rem_write receipt --pass "$tmp/rtr-c2-pass.json" --codex-state "$rem_state" --codex-repo-dir "$repo" >/dev/null
+jq -n --arg head "$spent_new_head" '{schema:2,run_id:"run-remediation",stage:"integration",round:1,reviewed_head:$head,adjudications:[]}' \
+    >"$tmp/rtr-c2-adj.json"
+rem_write adjudicate --file "$tmp/rtr-c2-adj.json" >/dev/null
+node --input-type=module -e '
+  const { integrationExitForRunDir } = await import(process.argv[2]);
+  const result = await integrationExitForRunDir(process.argv[1], { integrationCap: 5 });
+  if (result.rounds_counted !== 1 || result.clean_streak !== 1 || result.cycles[0].cycle !== 2 || result.action !== "settle")
+    throw new Error(JSON.stringify(result));
+' "$rem_dir" "$asset_dir/dev-flow-exit.mjs" || fail "retained settlement counted toward clean streak"
+MIXED_REAL_CHECKER="$recovery_checker" MIXED_CHECKER_PATH="$capture_bin:$PATH" \
+    CAPTURE_HEAD="$spent_new_head" CAPTURE_BASE="$capture_base" CAPTURE_CLEAN=1 \
+    CAPTURE_TRIGGER_AT=2026-10-01T00:24:45Z CAPTURE_REACTION_AT=2026-10-01T00:25:00Z \
+    bash "$source_root/scripts/test-integrate-readiness.sh" --checker-history-record "$rem_dir" "$rem_state" "$repo" \
+    >"$tmp/rtr-readiness.log" 2>&1 || fail "retained settlement handoff: $(cat "$tmp/rtr-readiness.log")"
+# Tampering with the retained settlement ruling fails replay validation.
+cp "$rem_dir/rulings/$rtr_settle_digest" "$tmp/rtr-settle-backup.json"
+jq '.snapshot.charged_cycles = 0' "$tmp/rtr-settle-backup.json" >"$rem_dir/rulings/$rtr_settle_digest"
+if node --input-type=module -e '
+  const { integrationExitForRunDir } = await import(process.argv[2]);
+  await integrationExitForRunDir(process.argv[1], { integrationCap: 5 });
+' "$rem_dir" "$asset_dir/dev-flow-exit.mjs" >/dev/null 2>&1; then
+    mv "$tmp/rtr-settle-backup.json" "$rem_dir/rulings/$rtr_settle_digest"
+    fail "tampered retained settlement ruling passed replay validation"
+fi
+mv "$tmp/rtr-settle-backup.json" "$rem_dir/rulings/$rtr_settle_digest"
+git -C "$repo" update-ref "refs/heads/$integration_branch" "$spent_old_head" "$spent_new_head"
+integration_head="$spent_old_head"
+rm -f "$rem_dir/passes/integration-r1-integrator.json" "$rem_dir/adjudications/integration-r1.json"
+cp "$tmp/rtr-orig-plan.json" "$rtr_plan_file"
+if [ "$rtr_pointer_existed" -eq 1 ]; then
+    cp "$tmp/rtr-orig-pointer.json" "$rtr_pointer"
+else
+    rm -f "$rtr_pointer"
+fi
+pass "settle-retained-review settles single-attempt spent history, forces fresh charged cycle 2, and reaches handoff"
 cp "$tmp/rem-reserved.json" "$rem_dir/run.json"
 cp "$tmp/rem-reserve-state.json" "$rem_state"
 cp "$tmp/spent-policy-before.json" "$rem_dir/policy.json"
@@ -4933,7 +5385,349 @@ ROWS
     aw transition --stage review --exit converged-a --at "$at" --from-stage challenge --record-digest "$d1" --generation 1 >"$tmp/retry.out"
     grep -Fq 'no change (already recorded)' "$tmp/retry.out" || fail 'landed advance retry was not adopted'
     cmp -s "$adv_run" "$tmp/advance-landed.json" || fail 'adopted retry rewrote the record'
+    # A replay with a defaulted --at is refused, never adopted: the default is
+    # the current second, which a concurrent advance can share (#2437).
+    expect_refused 'replay without --at' 'adopts it only with the explicit --at' \
+        aw transition --stage review --exit converged-a --from-stage challenge --record-digest "$d1" --generation 1
+    cmp -s "$adv_run" "$tmp/advance-landed.json" || fail 'a refused replay without --at rewrote the record'
     aw transition --stage implement --exit 'fix round' --at 2026-01-01T00:12:00Z >/dev/null ||
         fail 'review -> implement (a fix dispatch) required an advance binding'
-    pass 'a landed advance adopts on retry and a fix dispatch out of review needs no binding'
+    pass 'a landed advance adopts only on a retry with its explicit --at; a fix dispatch out of review needs no binding'
+)
+
+# Upward overrides (harmon-devkit#2437): bound to the open stage and its next
+# unadjudicated round within the recorded cap, once, and outstanding until
+# that round is adjudicated; no transition leaves the stage while one is.
+(
+    ov=run-override
+    # Use the isolated tools repository's committed policy and real branch.
+    repo="$tool_root"
+    state="$repo/.git/dev-flow-v2"
+    git -C "$repo" branch "fixture-$ov" HEAD
+    new_run "$ov"
+    write_plan s-override 902437:run-override
+    acquire s-override alice
+    ov_dir="$state/runs/$ov"
+    ov_run="$ov_dir/run.json"
+    printf '{"branch":"fixture-%s"}\n' "$ov" >"$ov_dir/branch.json"
+    node "$asset_dir/devflow-policy.mjs" resolve --policy "$repo/.devflow.toml" --registry "$repo/agent-registry.json" \
+        --taskfile-dir "$source_root" --rigor standard --json >"$tmp/ov-policy.json"
+    cp "$tmp/ov-policy.json" "$ov_dir/policy.json"
+    ow() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-override)" node "$writer" "$@" --slate s-override --session alice --run-id "$ov") </dev/null; }
+    minute=1
+    for stage in claim implement verify challenge; do
+        ow transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
+        minute=$((minute + 1))
+    done
+    cp "$ov_run" "$tmp/override-open.json"
+    request=(upward-override --actor maintainer --instruction 'one more challenge pass' --at 2026-01-01T00:06:00Z)
+    override=("${request[@]}" --policy .devflow.toml --merge-base-policy .devflow.toml)
+    expect_usage 'override of a non-confidence stage' '--stage must be challenge or review' ow "${override[@]}" --stage verify --round 2
+    expect_usage 'override without a round' '--round must be a positive integer' ow "${override[@]}" --stage challenge --round 0
+    # Only a converged stage is overridden upward: never before its first
+    # adjudicated round.
+    expect_refused 'override before any adjudicated round' 'has no adjudicated round' ow "${override[@]}" --stage challenge --round 1
+    cmp -s "$ov_run" "$tmp/override-open.json" || fail 'a refused round-1 override changed the record'
+    adjudicate "$ov" defer
+    while IFS='|' read -r label pattern mutate args; do
+        eval "$mutate"
+        read -r -a extra <<<"$args"
+        expect_refused "$label" "$pattern" ow "${override[@]}" "${extra[@]}"
+        cp "$tmp/ov-policy.json" "$ov_dir/policy.json"
+        cmp -s "$ov_run" "$tmp/override-open.json" || fail "$label: refusal changed the record"
+    done <<'ROWS'
+stage not open|is not the run's open stage|:|--stage review --round 2
+not the next round|next unadjudicated challenge round, 2|:|--stage challenge --round 3
+above the cap|record a cap authorization (authorize-cap) instead|printf '{"rounds":{"challenge":1,"review":1}}\n' >"$ov_dir/policy.json"|--stage challenge --round 2
+ROWS
+    expect_refused 'adjudication filename without a converged verdict' 'converged' ow "${override[@]}" --stage challenge --round 2
+    rm "$ov_dir/adjudications/challenge-r1.json"
+    head="$(git -C "$repo" rev-parse HEAD)"
+    jq --arg id "$ov" --arg head "$head" '
+        .run.run_id = $id | .head = $head | .payload.reviewed_head = $head | .producer.tier = "apex"
+        | .produced_at = "2026-01-01T00:05:00Z"
+    ' "$repo/ai/schemas/fixtures/result.challenger.schema/valid/empty-findings.json" >"$tmp/ov-pass.json"
+    jq -n --arg id "$ov" --arg head "$head" \
+        '{schema:2,run_id:$id,stage:"challenge",round:1,reviewed_head:$head,adjudications:[]}' >"$tmp/ov-adj.json"
+    ow receipt --pass "$tmp/ov-pass.json" >/dev/null
+    ow adjudicate --file "$tmp/ov-adj.json" >/dev/null
+    # Weaken only divergence detection. The retained round caps still match.
+    sed '/^\[convergence\]$/,/^\[/s/count_rising", increases = 2/count_rising", increases = 9/' \
+        "$repo/.devflow.toml" >"$tmp/weaker.toml"
+    cmp -s "$repo/.devflow.toml" "$tmp/weaker.toml" && fail 'fixture did not weaken convergence'
+    expect_usage 'unbound candidate policy' 'exactly one of --merge-base-policy' \
+        ow "${request[@]}" --stage challenge --round 2 --policy "$tmp/weaker.toml"
+    expect_usage 'conflicting merge-base inputs' 'exactly one of --merge-base-policy' \
+        ow "${override[@]}" --stage challenge --round 2 --merge-base-policy-absent
+    pass 'override requires an explicit merge-base choice even when round caps match'
+    touch "$repo/.git/info/grafts"
+    expect_refused 'override with grafts' 'grafted history' ow "${override[@]}" --stage challenge --round 2
+    rm "$repo/.git/info/grafts"
+    # One governing invocation must see the writer's refreshed ledger and
+    # the same policy inputs as record-pass, even on an otherwise clean round.
+    cat >"$tmp/override-engine.mjs" <<'JS'
+import { existsSync, writeFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
+const args = process.argv.slice(2)
+const value = (key) => args[args.indexOf(key) + 1]
+writeFileSync(import.meta.filename + '.called', '', { flag: 'wx' })
+assert.ok(args.includes('--verification-only'))
+assert.equal(value('--rigor'), 'standard')
+assert.equal(value('--merge-base-policy'), value('--policy'))
+assert.equal(value('--repo-root'), process.cwd())
+for (const key of ['--history', '--heads']) assert.ok(existsSync(value(key)))
+console.log(JSON.stringify({ stage: 'challenge', outcome: 'continue', action: 'dispatch', reason: 'governing_engine' }))
+JS
+    expect_refused 'override under a different governing engine' 'continue/governing_engine' \
+        ow "${override[@]}" --stage challenge --round 2 --exit-engine "$tmp/override-engine.mjs" \
+        --repo-root "$repo" --rigor deep
+    ow "${override[@]}" --stage challenge --round 2 >/dev/null || fail 'the upward override was not recorded'
+    jq -e '.upward_overrides == [{stage: "challenge", round: 2, actor: "maintainer", instruction: "one more challenge pass", at: "2026-01-01T00:06:00Z"}]' "$ov_run" >/dev/null ||
+        fail 'the upward override was not recorded bound to its stage and round'
+    # It is also a human touchpoint the retro and dev-flow stats count.
+    jq -e '.interventions[-1] == {kind: "other", at: "2026-01-01T00:06:00Z", note: "upward override: challenge round 2 (maintainer): one more challenge pass"}' "$ov_run" >/dev/null ||
+        fail 'the upward override did not record its kind:other intervention'
+    expect_refused 'duplicate override' 'already has an upward override' ow "${override[@]}" --stage challenge --round 2
+    pass 'an upward override follows an adjudicated round, binds the open stage, its next round and cap headroom, once, with its intervention'
+
+    cp "$ov_run" "$tmp/override-recorded.json"
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$ov" challenge)
+    expect_refused 'advance over an outstanding override' 'upward override of challenge round 2 (maintainer) is outstanding' \
+        ow transition --stage review --exit converged --at 2026-01-01T00:07:00Z "${binding[@]}"
+    # An unbound fix dispatch would otherwise walk the run past the owed pass.
+    expect_refused 'fix dispatch over an outstanding override' 'upward override of challenge round 2 (maintainer) is outstanding' \
+        ow transition --stage implement --exit 'fix round' --at 2026-01-01T00:07:00Z
+    cmp -s "$ov_run" "$tmp/override-recorded.json" || fail 'a refused transition rewrote the overridden record'
+    no_candidates 'transition over an outstanding override'
+    pass 'no transition, bound advance or unbound fix dispatch, leaves a stage while its upward override is outstanding'
+    withdraw=(revoke-upward-override --stage challenge --round 2 --actor supervisor --instruction 'withdraw mistaken extra pass')
+    revoke=("${withdraw[@]}" --grant-at 2026-01-01T00:06:00Z)
+    expect_usage 'unnamed revocation' '--grant-at' ow "${withdraw[@]}"
+    expect_refused 'wrong grant' 'no outstanding' ow "${withdraw[@]}" --grant-at 2026-01-01T00:05:00Z
+    expect_refused 'backdated revocation' 'before the override' ow "${revoke[@]}" --at 2026-01-01T00:05:00Z
+    ow "${revoke[@]}" --at 2026-01-01T00:07:00Z >/dev/null
+    jq -e '.upward_overrides[0] | .actor == "maintainer" and .revocation ==
+        {actor:"supervisor", instruction:"withdraw mistaken extra pass", at:"2026-01-01T00:07:00Z"}' "$ov_run" >/dev/null ||
+        fail 'revocation lost the grant or its attribution'
+    expect_refused 'ambiguous grant timestamp' 'distinct --at' ow "${override[@]}" --stage challenge --round 2
+    ow upward-override --policy .devflow.toml --merge-base-policy .devflow.toml --stage challenge --round 2 --actor maintainer \
+        --instruction 'corrected request' --at 2026-01-01T00:08:00Z >/dev/null
+    cp "$ov_run" "$tmp/regranted.json"
+    ow "${revoke[@]}" >/dev/null
+    cmp -s "$ov_run" "$tmp/regranted.json" || fail 'replaying withdrawal of A changed grant B'
+    jq -e '.upward_overrides | length == 2 and .[0].revocation != null and .[1].revocation == null' "$ov_run" >/dev/null ||
+        fail 'grant B is not active after replay'
+    ow "${withdraw[@]}" --grant-at 2026-01-01T00:08:00Z --at 2026-01-01T00:09:00Z >/dev/null
+    pass 'a replay naming the withdrawn grant leaves its replacement intact'
+    expect_refused 'old binding after revocation' 'changed since the advance was computed' \
+        ow transition --stage review --exit converged --at 2026-01-01T00:10:00Z "${binding[@]}"
+    advance_bound "$ov" challenge ow transition --stage review --exit converged --at 2026-01-01T00:10:00Z >/dev/null
+    pass 'an attributed revocation preserves the grant and permits a newly bound advance'
+)
+
+# The advance holds the monitor's pointer lock from its generation check
+# through publication (harmon-devkit#2437). The lock is dev-flow-monitor.sh's
+# own protocol, so each language waits on the other's live owner and breaks
+# the other's dead one; these cases pin the two copies together.
+monitor_stamp() { printf '%s|%s|%s|n%s.fixture|%s\n' "$1" "$(hostname)" "$(id -u)" "$1" "$2"; }
+process_start() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//;s/ *$//'; }
+wait_for_file() {
+    local attempt
+    for attempt in $(seq 1 200); do
+        [ ! -e "$1" ] || return 0
+        sleep 0.05
+    done
+    fail "$2"
+}
+cat >"$tmp/hold-pointer-lock.mjs" <<'JS'
+import { existsSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+const [writer, pointer, held, release] = process.argv.slice(2)
+const { acquirePointerLock } = await import(pathToFileURL(writer).href)
+const unlock = acquirePointerLock(pointer)
+writeFileSync(held, `${process.pid}\n`)
+while (!existsSync(release)) await new Promise((resolve) => setTimeout(resolve, 50))
+unlock()
+JS
+# Observe real owner probes. Fail only the specified owner's lookup, never
+# the contender's own stamp. The 22nd observation is past the stale window.
+mkdir "$tmp/probe-bin"
+cat >"$tmp/probe-bin/ps" <<'SH'
+#!/usr/bin/env bash
+if [ "${!#}" = "$OBSERVE_PID" ]; then
+    echo x >>"$PROBES"
+    if [ "$(wc -l <"$PROBES")" -ge "$OBSERVATIONS" ]; then touch "$PROBES.ready"; fi
+    if [ "$OBSERVATIONS" -gt 1 ]; then exit 1; fi
+fi
+exec "$REAL_PS" "$@"
+SH
+chmod +x "$tmp/probe-bin/ps"
+export REAL_PS
+REAL_PS="$(command -v ps)"
+(
+    for language in node monitor; do
+        xl="run-probe-$language"
+        new_record "$xl"
+        printf 'fixture\n' >"$state/runs/$xl/owner-slate"
+        pointer="$(pointer_for_run "$xl")"
+        touch "$tmp/$xl.release"
+        if [ "$language" = node ]; then
+            contender=(node "$tmp/hold-pointer-lock.mjs" "$writer" "$pointer" "$tmp/$xl.held" "$tmp/$xl.release")
+        else
+            contender=("$monitor" activate --active-state "$pointer" --run-id "$xl" --branch "fixture-$xl"
+                --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)"
+                --writer feature-owner --repo-root "$repo")
+        fi
+        ln -s "$tmp/missing" "$pointer.lock"
+        rc=0
+        timeout 10 "${contender[@]}" >"$tmp/$xl.out" 2>&1 || rc=$?
+        { [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ -L "$pointer.lock" ] && grep -qF 'lock is not a file' "$tmp/$xl.out"; } ||
+            fail "$language did not refuse a dangling lock promptly (exit $rc): $(cat "$tmp/$xl.out")"
+        rm "$pointer.lock"
+        stamp="$(monitor_stamp "$$" "$(process_start "$$")")"
+        printf '%s\n' "$stamp" >"$pointer.lock"
+        PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$$" PROBES="$tmp/$xl.probes" OBSERVATIONS=22 \
+            "${contender[@]}" >"$tmp/$xl.out" 2>&1 &
+        child=$!
+        track_background "$child"
+        wait_for_file "$tmp/$xl.probes.ready" "$language failed to preserve a live owner through 22 failed probes"
+        [ "$(cat "$pointer.lock")" = "$stamp" ] || fail "$language broke a live owner's lock on failed probes"
+        rm "$pointer.lock"
+        wait "$child" || fail "$language failed after release: $(cat "$tmp/$xl.out")"
+        pass "$language refuses dangling locks and preserves the owner when ps fails"
+    done
+)
+(
+    lk=run-locks
+    new_run "$lk"
+    write_plan s-locks 902438:run-locks
+    acquire s-locks alice
+    lk_dir="$state/runs/$lk"
+    lk_run="$lk_dir/run.json"
+    lk_pointer="$(pointer_for_run "$lk")"
+    # Keep activate's full branch binding and match the writer's owner slate.
+    jq '.dispatch_admission.slate = "s-locks"' "$lk_run" >"$tmp/locks-run.json"
+    mv "$tmp/locks-run.json" "$lk_run"
+    lw() { (cd "$repo" && RUN_RECORD_OWNER_TOKEN="$(token_for s-locks)" node "$writer" "$@" --slate s-locks --session alice --run-id "$lk") </dev/null; }
+    minute=1
+    for stage in claim implement verify challenge; do
+        lw transition --stage "$stage" --exit fixture --at "2026-01-01T00:0${minute}:00Z" >/dev/null
+        minute=$((minute + 1))
+    done
+    cp "$lk_run" "$tmp/locks-open.json"
+
+    # The monitor (a live owner of its own stamp) bumps the generation while
+    # the advance waits on its lock: the advance reads the bump and refuses.
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$lk" challenge)
+    monitor_stamp "$$" "$(process_start "$$")" >"$lk_pointer.lock"
+    lw transition --stage review --exit converged --at 2026-01-01T00:10:00Z "${binding[@]}" >"$tmp/locks-race.out" 2>&1 &
+    racer=$!
+    track_background "$racer"
+    sleep 1
+    kill -0 "$racer" 2>/dev/null || fail "the advance did not wait on the monitor's held pointer lock: $(cat "$tmp/locks-race.out")"
+    jq '.generation = 2' "$lk_pointer" >"$lk_pointer.bumped"
+    mv "$lk_pointer.bumped" "$lk_pointer"
+    rm "$lk_pointer.lock"
+    rc=0
+    wait "$racer" || rc=$?
+    { [ "$rc" -eq 1 ] && grep -qF 'a stale generation cannot advance' "$tmp/locks-race.out"; } ||
+        fail "a generation bump during the advance was not refused (exit $rc): $(cat "$tmp/locks-race.out")"
+    cmp -s "$lk_run" "$tmp/locks-open.json" || fail 'the refused advance rewrote the record'
+    no_candidates 'generation bump during the advance'
+    pass 'a generation bump while the advance waits on the pointer lock refuses the advance'
+
+    # A dead monitor owner's stamp is broken by the Node writer, which publishes.
+    dead_pid="$(sh -c 'echo $$')"
+    monitor_stamp "$dead_pid" 'Thu Jan  1 00:00:00 2026' >"$lk_pointer.lock"
+    binding=()
+    while IFS= read -r line; do binding+=("$line"); done < <(bind_advance "$lk" challenge)
+    lw transition --stage review --exit converged --at 2026-01-01T00:11:00Z "${binding[@]}" >/dev/null ||
+        fail "the advance did not break a dead monitor owner's pointer lock"
+    [ ! -e "$lk_pointer.lock" ] || fail 'the advance left the pointer lock behind'
+    jq -e '.stage_transitions[-1].stage == "review"' "$lk_run" >/dev/null || fail 'the advance did not publish'
+    pass "the advance breaks a dead monitor owner's pointer lock and releases its own"
+
+    # Pause the real writer at the last possible point before publication.
+    # A monitor that actually probes its PID has lost the lock acquisition.
+    cp "$tmp/locks-open.json" "$lk_run"
+    cat >"$tmp/pause-rename.mjs" <<'JS'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const rename = fs.renameSync
+fs.renameSync = (from, to) => {
+  if (to === process.env.PAUSE_RUN) {
+    fs.writeFileSync(to + '.paused', String(process.pid))
+    const deadline = Date.now() + 30000
+    while (!fs.existsSync(to + '.resume')) {
+      if (Date.now() > deadline) throw Error('timed out waiting for the monitor')
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+    }
+  }
+  return rename(from, to)
+}
+syncBuiltinESMExports()
+JS
+    PAUSE_RUN="$lk_run" NODE_OPTIONS="--import=\"$tmp/pause-rename.mjs\"" \
+        lw transition --stage review --exit converged --at 2026-01-01T00:11:00Z "${binding[@]}" >"$tmp/paused.out" 2>&1 &
+    racer=$!
+    track_background "$racer"
+    wait_for_file "$lk_run.paused" 'writer did not pause before rename'
+    paused_pid="$(cat "$lk_run.paused")"
+    [ "$(cut -d'|' -f1 "$lk_pointer.lock")" = "$paused_pid" ] || fail 'writer released the pointer lock before rename'
+    PATH="$tmp/probe-bin:$PATH" OBSERVE_PID="$paused_pid" PROBES="$tmp/bump" OBSERVATIONS=1 \
+        "$monitor" activate --active-state "$lk_pointer" --run-id "$lk" --branch "fixture-$lk" \
+        --expected-predecessor "$lk" --expected-generation 2 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+        --writer feature-owner --repo-root "$repo" >"$tmp/bump.out" 2>&1 &
+    activator=$!
+    track_background "$activator"
+    wait_for_file "$tmp/bump.ready" 'monitor did not contend for the paused writer lock'
+    cmp -s "$lk_run" "$tmp/locks-open.json" || fail 'advance published before resume'
+    [ "$(jq .generation "$lk_pointer")" = 2 ] || fail 'monitor bumped generation during publication'
+    touch "$lk_run.resume"
+    wait "$racer" || fail "paused writer failed: $(cat "$tmp/paused.out")"
+    wait "$activator" || fail "monitor failed after publication: $(cat "$tmp/bump.out")"
+    [ "$(jq .generation "$lk_pointer")" = 3 ] && jq -e '.stage_transitions[-1].stage == "review"' "$lk_run" >/dev/null ||
+        fail 'writer and monitor did not both publish after resume'
+    pass 'a real activation cannot bump generation between the advance check and rename'
+)
+(
+    # The monitor's activate waits on a live Node owner past its two-second
+    # stale window, and breaks a killed Node owner's stamp.
+    activate_fixture() {
+        "$monitor" activate --active-state "$(pointer_for_run "$1")" --run-id "$1" --branch "fixture-$1" \
+            --expected-predecessor absent --expected-generation 0 --registry-revision "$(git -C "$repo" rev-parse HEAD)" \
+            --writer feature-owner --repo-root "$repo"
+    }
+    for xl in run-xlock-live run-xlock-dead; do
+        new_record "$xl"
+        printf 'fixture\n' >"$state/runs/$xl/owner-slate"
+        xl_pointer="$(pointer_for_run "$xl")"
+        node "$tmp/hold-pointer-lock.mjs" "$writer" "$xl_pointer" "$tmp/$xl.held" "$tmp/$xl.release" &
+        holder=$!
+        track_background "$holder"
+        wait_for_file "$tmp/$xl.held" "$xl: the Node holder never took the pointer lock"
+        [ "$(cut -d'|' -f1 "$xl_pointer.lock")" = "$holder" ] || fail "$xl: the lock does not carry the Node holder's stamp"
+        if [ "$xl" = run-xlock-live ]; then
+            activate_fixture "$xl" >"$tmp/$xl.out" 2>&1 &
+            activator=$!
+            track_background "$activator"
+            sleep 3
+            kill -0 "$activator" 2>/dev/null || fail "$xl: the monitor took a pointer lock a live Node owner held: $(cat "$tmp/$xl.out")"
+            [ ! -e "$xl_pointer" ] || fail "$xl: the monitor activated under a live Node owner's lock"
+            : >"$tmp/$xl.release"
+            wait "$holder" || fail "$xl: the Node holder failed"
+            wait "$activator" || fail "$xl: activation failed after the Node owner released: $(cat "$tmp/$xl.out")"
+        else
+            kill -9 "$holder"
+            wait "$holder" 2>/dev/null || true
+            [ -e "$xl_pointer.lock" ] || fail "$xl: the killed Node holder left no lock to break"
+            activate_fixture "$xl" >"$tmp/$xl.out" 2>&1 || fail "$xl: the monitor did not break a dead Node owner's lock: $(cat "$tmp/$xl.out")"
+        fi
+        jq -e --arg run "$xl" '.run_id == $run and .generation == 1' "$xl_pointer" >/dev/null || fail "$xl: activation did not publish generation 1"
+        [ ! -e "$xl_pointer.lock" ] || fail "$xl: the monitor left the pointer lock behind"
+        rm "$state/runs/$xl/owner-slate"
+    done
+    pass "the monitor waits on a live Node pointer-lock owner and breaks a dead one's stamp"
 )
