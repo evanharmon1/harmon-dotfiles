@@ -20,7 +20,7 @@
 # A run does these in order. There is deliberately no `set -e`: every step is
 # attempted even when an earlier one fails, and the failures are reported
 # together at the end.
-#   1. chezmoi   pull the source repo, re-add local edits, apply
+#   1. chezmoi   pull the source repo, re-add files edited on this Mac, apply
 #   2. mackup    back up app settings to iCloud
 #   3. mas       upgrade Mac App Store apps
 #   4. brew      update, upgrade, cleanup, then dump what is installed to
@@ -36,7 +36,8 @@
 # last result. The script keeps the Mac awake for its own duration.
 #
 # Do not run it as root or with sudo: Homebrew refuses to run that way.
-# `DEBUG=1 updateMac.sh` traces every command.
+# `DEBUG=1 updateMac.sh` traces every command except the ones that handle the
+# Pushover credentials, so a trace never puts them in the run log.
 #
 # Pushover notifications are optional. Set PUSHOVER_TOKEN and PUSHOVER_USER in
 # the environment or in ~/.config/updateMac/env (a per-machine file this repo
@@ -46,6 +47,18 @@ set -uo pipefail
 [ -n "${DEBUG:-}" ] && set -x
 
 FAILED=()
+
+# Shell tracing is switched off wherever the Pushover credentials are read or
+# used, and back on afterwards when DEBUG asked for it.
+trace_off() {
+    { set +x; } 2>/dev/null
+}
+
+trace_on() {
+    if [ -n "${DEBUG:-}" ]; then
+        set -x
+    fi
+}
 
 notify() {
     # macOS notification; no-op if terminal-notifier isn't installed.
@@ -73,19 +86,23 @@ curl_quote() {
 pushover() {
     # $1 = priority, $2 = message; no-op when curl or the credentials are
     # missing. The request reaches curl as a config stream on stdin, so the
-    # credentials never appear in the process list as arguments.
+    # credentials never appear in the process list as arguments. --max-time
+    # keeps an unresponsive notification service from holding up the run.
+    trace_off
     if command -v curl >/dev/null 2>&1 && [ -n "${PUSHOVER_TOKEN:-}" ] && [ -n "${PUSHOVER_USER:-}" ]; then
         {
             printf 'form-string = "token=%s"\n' "$(curl_quote "$PUSHOVER_TOKEN")"
             printf 'form-string = "user=%s"\n' "$(curl_quote "$PUSHOVER_USER")"
             printf 'form-string = "priority=%s"\n' "$(curl_quote "$1")"
             printf 'form-string = "message=%s"\n' "$(curl_quote "$2")"
-        } | curl -s -o /dev/null --config - https://api.pushover.net/1/messages.json
+        } | curl -s -o /dev/null --max-time 15 --config - https://api.pushover.net/1/messages.json
     fi
+    trace_on
 }
 
 sync_dotfiles() {
-    local cz_src
+    local cz_src status_out line
+    local local_edits=()
 
     if ! command -v chezmoi >/dev/null 2>&1 || [ ! -d "$(chezmoi source-path 2>/dev/null)" ]; then
         echo "WARNING: chezmoi not installed or not initialized - skipping (run: chezmoi init https://github.com/evanharmon1/harmon-dotfiles.git)"
@@ -94,8 +111,8 @@ sync_dotfiles() {
 
     # Sync order matters:
     #   pull    brings the source repo up to date (merged dotfiles PRs land);
-    #   re-add  captures local edits to managed plain files back into the
-    #           source FIRST, so the apply below cannot clobber them (with
+    #   re-add  captures files edited on this Mac back into the source FIRST,
+    #           so the apply below cannot clobber them (with
     #           git.autoCommit/autoPush in chezmoi.toml it also commits+pushes);
     #   apply   then deploys source-side changes to the live files - without
     #           it, a merged dotfiles PR never actually lands on this machine.
@@ -116,7 +133,27 @@ sync_dotfiles() {
         return 0
     fi
 
-    chezmoi re-add || FAILED+=("chezmoi re-add")
+    # Re-add only what was edited here, by name. A bare `chezmoi re-add`
+    # copies EVERY live file that differs from the source back into it, and
+    # after the pull that includes files a merged change just updated: this
+    # Mac's stale copy would replace the new one in the source and be pushed.
+    # An `M` in the first status column means the file changed since chezmoi
+    # last wrote it, which only an edit on this machine does.
+    if ! status_out=$(chezmoi status --include=files --path-style=absolute); then
+        echo "ERROR: 'chezmoi status' failed, so local edits cannot be told from pending updates - skipping re-add + apply"
+        FAILED+=("chezmoi status")
+        return 0
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+        M*) local_edits+=("${line:3}") ;;
+        esac
+    done <<<"$status_out"
+    if [ "${#local_edits[@]}" -gt 0 ]; then
+        echo "Re-adding ${#local_edits[@]} file(s) edited on this Mac:"
+        printf '  %s\n' "${local_edits[@]}"
+        chezmoi re-add -- "${local_edits[@]}" || FAILED+=("chezmoi re-add")
+    fi
     chezmoi apply || FAILED+=("chezmoi apply")
     # Drift after a successful sync means something is still not deployed
     # (e.g. apply refused to overwrite a hand-edited template) - surface it as
@@ -279,8 +316,10 @@ main() {
 
     env_file="${UPDATE_MAC_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/updateMac/env}"
     if [ -f "$env_file" ]; then
+        trace_off
         # shellcheck source=/dev/null
         source "$env_file"
+        trace_on
     fi
 
     script_start_time=$(date +%s)

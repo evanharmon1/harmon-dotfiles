@@ -82,15 +82,22 @@ shift
 exec "$@"
 EOF
 
-# CZ_SRC is the source path it reports, CZ_DRIFT what `status` prints, and
-# CZ_APPLY_CLOBBERS a file `apply` overwrites in place.
+# CZ_SRC is the source path it reports, CZ_LOCAL_EDITS what the per-file
+# `status --include=files` query prints, CZ_DRIFT what a bare `status` prints,
+# and CZ_APPLY_CLOBBERS a file `apply` overwrites in place.
 cat >"$bin/chezmoi" <<'EOF'
 #!/usr/bin/env bash
 . "$STUB_LIB"
 stub_fails && exit 1
 case "${1:-}" in
 source-path) printf '%s\n' "$CZ_SRC" ;;
-status) [ -z "${CZ_DRIFT:-}" ] || printf '%s\n' "$CZ_DRIFT" ;;
+status)
+    if [ "$#" -gt 1 ]; then
+        [ -z "${CZ_LOCAL_EDITS:-}" ] || printf '%s\n' "$CZ_LOCAL_EDITS"
+    else
+        [ -z "${CZ_DRIFT:-}" ] || printf '%s\n' "$CZ_DRIFT"
+    fi
+    ;;
 apply) [ -z "${CZ_APPLY_CLOBBERS:-}" ] || printf 'echo CLOBBERED\nexit 99\n' >"$CZ_APPLY_CLOBBERS" ;;
 esac
 exit 0
@@ -224,7 +231,7 @@ expect_rc 0 "clean run"
 expect_status "SUCCESS" "clean run"
 expect_order "clean run" \
     "chezmoi git -- pull --autostash --rebase" \
-    "chezmoi re-add" \
+    "chezmoi status --include=files --path-style=absolute" \
     "chezmoi apply" \
     "mackup backup --force" \
     "mas upgrade" \
@@ -235,6 +242,7 @@ expect_order "clean run" \
     "brew bundle dump --force --file=$home/Brewfile" \
     "pipx upgrade-all"
 expect_out "Finished updateMac.sh [SUCCESS]" "clean run"
+grep -q '^chezmoi re-add' "$calls" && fail "clean run: re-add ran with nothing edited on this Mac"
 grep -Eq '^caffeinate -dimsu -w [0-9]+$' "$calls" ||
     fail "clean run: the script did not keep the Mac awake for its own PID"
 grep -q '^curl ' "$calls" && fail "clean run: Pushover was called with no credentials configured"
@@ -268,7 +276,6 @@ while IFS='|' read -r failing reported; do
     expect_call "pipx upgrade-all" "'$failing' failing"
 done <<'EOF'
 chezmoi git|chezmoi git pull
-chezmoi re-add|chezmoi re-add
 chezmoi apply|chezmoi apply
 mackup backup|mackup backup
 brew update|brew update
@@ -289,10 +296,46 @@ run GIT_DIRTY=" M Taskfile.yml"
 expect_rc 1 "dirty source"
 expect_status "FAILED (1 step(s): chezmoi re-add/apply skipped (dirty source tree))" "dirty source"
 expect_call "chezmoi git -- pull --autostash --rebase" "dirty source"
-refute_call "chezmoi re-add" "dirty source"
+grep -q '^chezmoi re-add' "$calls" && fail "dirty source: re-add ran against a dirty source tree"
 refute_call "chezmoi apply" "dirty source"
 expect_out " M Taskfile.yml" "dirty source"
 expect_call "mackup backup --force" "dirty source"
+
+echo "==> only files edited on this Mac are re-added, by name, before apply"
+make_home
+# Status lines as chezmoi prints them: an M in the first column is an edit made
+# here; a blank first column is an update still to be applied from the source.
+edits="MM $home/Brewfile
+ M $home/.claude/hooks/git-merge-guard.py
+M  $home/.config/some app/settings.json
+DA $home/.gone"
+run_in_home CZ_LOCAL_EDITS="$edits"
+expect_rc 0 "local edits"
+expect_order "local edits" \
+    "chezmoi git -- pull --autostash --rebase" \
+    "chezmoi status --include=files --path-style=absolute" \
+    "chezmoi re-add -- $home/Brewfile $home/.config/some app/settings.json" \
+    "chezmoi apply"
+refute_call "chezmoi re-add" "local edits"
+grep -Fq "git-merge-guard.py" "$calls" &&
+    fail "local edits: a file only the source changed was re-added, which would revert the merged change"
+grep -Fq ".gone" "$calls" && fail "local edits: a file deleted on this Mac was passed to re-add"
+expect_out "Re-adding 2 file(s) edited on this Mac:" "local edits"
+
+echo "==> a failed re-add fails the run"
+make_home
+run_in_home CZ_LOCAL_EDITS="MM $home/Brewfile" FAIL_ON="chezmoi re-add"
+expect_rc 1 "re-add failing"
+expect_status "FAILED (1 step(s): chezmoi re-add)" "re-add failing"
+expect_call "chezmoi apply" "re-add failing"
+
+echo "==> when local edits cannot be listed, nothing is re-added or applied"
+run FAIL_ON="chezmoi status --include"
+expect_rc 1 "status failing"
+expect_status "FAILED (1 step(s): chezmoi status)" "status failing"
+grep -q '^chezmoi re-add' "$calls" && fail "status failing: re-add ran without knowing what was edited"
+refute_call "chezmoi apply" "status failing"
+expect_call "mackup backup --force" "status failing"
 
 echo "==> drift left after the sync fails the run"
 run CZ_DRIFT=" M .zshrc"
@@ -324,7 +367,7 @@ mkdir -p "$tmp/xdg/updateMac"
 printf 'PUSHOVER_TOKEN=tok-SECRET\nPUSHOVER_USER=usr-SECRET\n' >"$tmp/xdg/updateMac/env"
 run XDG_CONFIG_HOME="$tmp/xdg"
 expect_rc 0 "pushover"
-expect_call "curl -s -o /dev/null --config - https://api.pushover.net/1/messages.json" "pushover"
+expect_call "curl -s -o /dev/null --max-time 15 --config - https://api.pushover.net/1/messages.json" "pushover"
 grep -Fq "SECRET" "$calls" && fail "pushover: a credential was passed to curl as an argument"
 refute_out "SECRET" "pushover"
 for expected in \
@@ -347,6 +390,18 @@ grep -Fxq -- 'form-string = "token=a\"b\\c"' "$home/curl-stdin" ||
 $(cat "$home/curl-stdin")"
 grep -Fxq -- 'form-string = "priority=1"' "$home/curl-stdin" ||
     fail "pushover failure: the failure was not sent at high priority"
+
+echo "==> DEBUG tracing covers the run but never the credentials"
+run XDG_CONFIG_HOME="$tmp/xdg" DEBUG=1
+expect_rc 0 "debug trace"
+grep -Eq '^\++ brew update$' <<<"$out" || fail "debug trace: DEBUG=1 did not trace the run's commands"
+refute_out "SECRET" "debug trace"
+grep -Fq "SECRET" "$home/.log/updateMac/latest.log" &&
+    fail "debug trace: a credential was traced into the run log"
+grep -Fxq -- 'form-string = "token=tok-SECRET"' "$home/curl-stdin" ||
+    fail "debug trace: the credentials no longer reach curl"
+# Tracing has to come back on after each credential step, not just the first.
+grep -Eq '^\++ pipx upgrade-all$' <<<"$out" || fail "debug trace: tracing stayed off after a Pushover call"
 
 echo "==> credentials set in the environment work without an env file"
 run PUSHOVER_TOKEN=env-tok PUSHOVER_USER=env-usr

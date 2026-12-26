@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # check_for_pattern.sh — search a directory tree for file names matching a
 # pattern, case-insensitively. Exits 1 if anything matched and 0 if nothing
-# did, so it can guard a step that must not run when a file is present.
+# did, so it can guard a step that must not run when a file is present. Exits
+# 2 when the search itself failed (a missing or unreadable directory), because
+# a search that could not look is not a search that found nothing.
 #
 # Managed by chezmoi from harmon-dotfiles
 # (dot_local/bin/executable_check_for_pattern.sh) and deployed to
@@ -15,8 +17,13 @@ usage() {
 }
 
 check() {
+    local matches
     echo "Searching in: $1"
-    if [[ -n $(find "$1" -iname "$2") ]]; then
+    if ! matches=$(find "$1" -iname "$2"); then
+        echo "check_for_pattern.sh: could not search all of $1" >&2
+        exit 2
+    fi
+    if [[ -n $matches ]]; then
         echo -e "\033[0;31m  $2 found!  \033[0m"
         exit 1
     else

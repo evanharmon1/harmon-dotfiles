@@ -18,7 +18,8 @@ listed under [Differences from the harmon-ops version](#differences-from-the-har
 
 Do not run it with `sudo`; Homebrew refuses to run as root. The script keeps
 the Mac awake for its own duration, so it needs no `caffeinate` wrapper.
-`DEBUG=1 updateMac.sh` traces every command.
+`DEBUG=1 updateMac.sh` traces every command except the ones that handle the
+Pushover credentials.
 
 Nothing schedules it. Run it when you want it.
 
@@ -29,7 +30,7 @@ collected and reported together at the end.
 
 | Step | What runs | If it fails |
 | --- | --- | --- |
-| Dotfiles | `chezmoi git -- pull --autostash --rebase`, then `chezmoi re-add`, then `chezmoi apply` | the run fails |
+| Dotfiles | `chezmoi git -- pull --autostash --rebase`, then `chezmoi re-add` of the files edited on this Mac, then `chezmoi apply` | the run fails |
 | App settings | `mackup backup --force` (copies settings to iCloud; often 15 minutes or more) | the run fails |
 | Mac App Store | `mas upgrade` | warning only |
 | Homebrew | `brew update`, `brew upgrade --formula`, `brew upgrade --cask`, `brew cleanup`, `brew bundle dump --force --file=~/Brewfile` | the run fails, except the cask upgrade, which only warns |
@@ -51,12 +52,27 @@ directly to a managed plain file is captured into this repository before
 `apply` could overwrite it. With `autoCommit` and `autoPush` set in
 `chezmoi.toml`, that capture is also committed and pushed.
 
-Two guards keep the sync from doing damage:
+Only files edited on this Mac are re-added, and they are named one by one.
+A bare `chezmoi re-add` copies every live file that differs from the source
+back into it. Straight after a pull, that includes every file a merged change
+just updated, so the Mac's old copy would replace the new one in the
+repository and be pushed. The script asks `chezmoi status` which files changed
+since chezmoi last wrote them, and re-adds those alone.
+
+A file edited on this Mac and also changed in the repository since the last
+run is still re-added: this Mac's copy wins, and the repository's change to
+that one file is overwritten. `~/Brewfile` is the usual case, because every
+run rewrites it.
+
+Three guards keep the sync from doing damage:
 
 - **A dirty source tree skips `re-add` and `apply`.** chezmoi's auto-commit
   stages the whole source tree, so an unrelated uncommitted change in the
   clone would be swept into the dotfile commit. The run reports this as a
   failure. Commit or stash the change and run again.
+- **If `chezmoi status` fails, nothing is re-added or applied.** Without it
+  the script cannot tell an edit made here from an update waiting to be
+  applied.
 - **Drift left after the sync is a failure.** If `chezmoi status` still lists
   files after `apply`, something did not deploy. The usual cause is a
   hand-edited template: `re-add` cannot capture those, so edit them at the
@@ -104,7 +120,9 @@ PUSHOVER_USER=$(op read "op://<vault>/<item>/credential" --no-newline)
 ```
 
 Without both values the run skips Pushover and says nothing about it. A
-failed run is pushed at high priority. `UPDATE_MAC_ENV` names a different file.
+failed run is pushed at high priority. Each push gives up after 15 seconds, so
+an unreachable service cannot stall the run. `UPDATE_MAC_ENV` names a
+different file.
 
 ## Differences from the harmon-ops version
 
@@ -114,6 +132,9 @@ failed run is pushed at high priority. `UPDATE_MAC_ENV` names a different file.
   packages to `BrewfileSuperset`.** `~/Brewfile` under chezmoi is the record.
 - **Pushover credentials come from `~/.config/updateMac/env`**, not from a
   `.env` beside the script, and reach `curl` on stdin instead of as arguments.
+- **`re-add` names the files edited on this Mac** instead of running bare.
+  Run bare after a pull, as it was, it put this Mac's old copy of any file a
+  merged change had just updated back into the repository.
 - **Notifications carry no icon.** The icon files stayed behind.
 - **The mackup heartbeat stops with the backup.** Its pending `sleep` used to
   outlive the step.
@@ -125,5 +146,6 @@ failed run is pushed at high priority. `UPDATE_MAC_ENV` names a different file.
 
 `task test:update-mac`, part of `task verify`, runs the script against a
 throwaway `HOME` with every tool stubbed. It covers step order, which failures
-fail the run, the two sync guards, missing tools, Pushover, log pruning, and
+fail the run, which files are re-added, the sync guards, missing tools,
+Pushover, log pruning, and
 the script being replaced mid-run.

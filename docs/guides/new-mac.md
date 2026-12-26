@@ -86,7 +86,24 @@ softwareupdate --install --all
 eval "$(/opt/homebrew/bin/brew shellenv)"
 ```
 
-### 3. Apply the dotfiles
+### 3. Set up 1Password
+
+One of the dotfile templates reads a secret from 1Password while chezmoi
+renders it, so `chezmoi diff` and `chezmoi apply` fail until the `op` command
+works.
+
+- [ ] Install 1Password and its command line tool:
+
+```sh
+brew install --cask 1password 1password-cli
+```
+
+- [ ] Open 1Password and sign in: `open -a 1Password`
+- [ ] In 1Password, turn on Settings → Developer → Integrate with 1Password
+  CLI
+- [ ] Confirm the shell can reach it: `op vault list`
+
+### 4. Apply the dotfiles
 
 - [ ] Install the tools the next steps need, and sign in to GitHub. Git
   pushes authenticate through `gh`.
@@ -126,7 +143,7 @@ chezmoi apply
 This deploys the shell configuration, `~/Brewfile`, and the scripts in
 `~/.local/bin`, `updateMac.sh` among them.
 
-### 4. Install packages
+### 5. Install packages
 
 - [ ] Edit `~/Brewfile` for this machine first: delete what it should not
   have. The file lists everything installed on the Mac that last ran
@@ -138,7 +155,7 @@ This deploys the shell configuration, `~/Brewfile`, and the scripts in
 caffeinate -disu brew bundle --file="$HOME/Brewfile"
 ```
 
-### 5. Finish the shell
+### 6. Finish the shell
 
 The managed `.zshrc` loads oh-my-zsh and two plugins that are not part of it.
 
@@ -157,7 +174,7 @@ git clone https://github.com/zsh-users/zsh-syntax-highlighting ~/.oh-my-zsh/cust
 
 - [ ] Open a new terminal window and confirm the prompt loads without errors.
 
-### 6. Restore app settings
+### 7. Restore app settings
 
 Mackup keeps app settings in iCloud. `~/.mackup.cfg` came with the dotfiles.
 
@@ -176,17 +193,12 @@ cp -R "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Mackup" "$backup/"
 mackup restore
 ```
 
-### 7. 1Password and secrets
-
-- [ ] Open 1Password and sign in: `open -a 1Password`
-- [ ] Turn on the 1Password CLI integration, so `op` works in the shell
-- [ ] To get Pushover notifications from `updateMac.sh`, create
-  `~/.config/updateMac/env` as described in [update-mac.md](update-mac.md#notifications)
-
 ### 8. Run updateMac.sh
 
 - [ ] Install any remaining Apple updates and restart if needed:
   `softwareupdate --install --all --restart`
+- [ ] To get Pushover notifications from `updateMac.sh`, create
+  `~/.config/updateMac/env` as described in [update-mac.md](update-mac.md#notifications)
 - [ ] Run it. Logging is automatic.
 
 ```sh
@@ -308,12 +320,12 @@ even restart the computer.
     - Workflow receives current files or folders in any application
     - Run Shell Script
     - Pass input as arguments
-    - `open -n -b "com.microsoft.VSCode" --args "$*"`
+    - `open -n -b "com.microsoft.VSCode" --args "$@"`
   - [ ] Open in VS Code Insiders
     - Workflow receives current files or folders in any application
     - Run Shell Script
     - Pass input as arguments
-    - `open -n -b "com.visualstudio.code.oss" --args "$*"`
+    - `open -n -b "com.microsoft.VSCodeInsiders" --args "$@"`
 - [ ] Install Brett Terpstra's tools
   - [ ] [Markdown Service Tools](https://brettterpstra.com/projects/markdown-service-tools/)
   - [ ] [SearchLink](https://brettterpstra.com/projects/searchlink/)
