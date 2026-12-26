@@ -64,7 +64,7 @@ run is still re-added: this Mac's copy wins, and the repository's change to
 that one file is overwritten. `~/Brewfile` is the usual case, because every
 run rewrites it.
 
-Three guards keep the sync from doing damage:
+Five guards keep the sync from doing damage or passing quietly:
 
 - **A dirty source tree skips `re-add` and `apply`.** chezmoi's auto-commit
   stages the whole source tree, so an unrelated uncommitted change in the
@@ -73,11 +73,18 @@ Three guards keep the sync from doing damage:
 - **If `chezmoi status` fails, nothing is re-added or applied.** Without it
   the script cannot tell an edit made here from an update waiting to be
   applied.
+- **If local edits were not captured, the Brewfile is not dumped.** That
+  covers the two cases above and a failed `re-add`. The dump would overwrite
+  an edit to `~/Brewfile` that is in no commit yet.
+- **Unpushed commits in the source clone are a failure.** If a push fails,
+  chezmoi keeps the commit locally and no later run retries it. The run says
+  how many commits are waiting. Push them from the clone.
 - **Drift left after the sync is a failure.** If `chezmoi status` still lists
   files after `apply`, something did not deploy. The usual cause is a
   hand-edited template: `re-add` cannot capture those, so edit them at the
   source with `chezmoi edit <file>`. Review with `chezmoi diff`. Scripts are
-  not counted: one that runs on every apply is always listed as pending.
+  not counted: one that runs on every apply is always listed as pending. A
+  drift check that cannot run at all is a failure too.
 
 ### The Brewfile
 
@@ -149,6 +156,7 @@ different file.
 
 `task test:update-mac`, part of `task verify`, runs the script against a
 throwaway `HOME` with every tool stubbed. It covers step order, which failures
-fail the run, which files are re-added, the sync guards, missing tools,
+fail the run, which files are re-added, the sync guards, a killed run,
+missing tools,
 Pushover, log pruning, and
 the script being replaced mid-run.

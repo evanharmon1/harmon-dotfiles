@@ -127,11 +127,16 @@ esac
 exit 0
 EOF
 
-# GIT_DIRTY is what `git status` prints for the chezmoi source tree.
+# Called as `git -C <dir> <subcommand> ...`. GIT_DIRTY is what `git status`
+# prints for the chezmoi source tree, and GIT_AHEAD how many of its commits
+# `git rev-list --count` finds unpushed.
 cat >"$bin/git" <<'EOF'
 #!/usr/bin/env bash
 . "$STUB_LIB"
-[ -z "${GIT_DIRTY:-}" ] || printf '%s\n' "$GIT_DIRTY"
+case "${3:-}" in
+status) [ -z "${GIT_DIRTY:-}" ] || printf '%s\n' "$GIT_DIRTY" ;;
+rev-list) printf '%s\n' "${GIT_AHEAD:-0}" ;;
+esac
 exit 0
 EOF
 
@@ -325,6 +330,10 @@ grep -q '^chezmoi re-add' "$calls" && fail "dirty source: re-add ran against a d
 refute_call "chezmoi apply" "dirty source"
 expect_out " M Taskfile.yml" "dirty source"
 expect_call "mackup backup --force" "dirty source"
+# An edit to ~/Brewfile was not captured, so the dump must not overwrite it.
+grep -q '^brew bundle dump' "$calls" && fail "dirty source: the Brewfile was dumped over edits this run did not capture"
+expect_out "WARNING: skipping 'brew bundle dump'" "dirty source"
+expect_call "brew cleanup" "dirty source"
 
 echo "==> only files edited on this Mac are re-added, by name, before apply"
 make_home
@@ -353,6 +362,7 @@ run_in_home CZ_LOCAL_EDITS="MM $home/Brewfile" FAIL_ON="chezmoi re-add"
 expect_rc 1 "re-add failing"
 expect_status "FAILED (1 step(s): chezmoi re-add)" "re-add failing"
 expect_call "chezmoi apply" "re-add failing"
+grep -q '^brew bundle dump' "$calls" && fail "re-add failing: the Brewfile was dumped over edits this run did not capture"
 
 echo "==> when local edits cannot be listed, nothing is re-added or applied"
 run FAIL_ON="chezmoi status --include"
@@ -361,12 +371,24 @@ expect_status "FAILED (1 step(s): chezmoi status)" "status failing"
 grep -q '^chezmoi re-add' "$calls" && fail "status failing: re-add ran without knowing what was edited"
 refute_call "chezmoi apply" "status failing"
 expect_call "mackup backup --force" "status failing"
+grep -q '^brew bundle dump' "$calls" && fail "status failing: the Brewfile was dumped over edits this run did not capture"
 
 echo "==> drift left after the sync fails the run"
 run CZ_DRIFT=" M .zshrc"
 expect_rc 1 "drift"
 expect_status "FAILED (1 step(s): chezmoi drift after sync)" "drift"
 expect_out "ERROR: chezmoi still reports drift after sync" "drift"
+
+echo "==> a drift check that cannot run fails the run"
+run FAIL_ON="chezmoi status --exclude"
+expect_rc 1 "drift check failing"
+expect_status "FAILED (1 step(s): chezmoi drift check)" "drift check failing"
+
+echo "==> commits left unpushed in the chezmoi source fail the run"
+run GIT_AHEAD=2
+expect_rc 1 "unpushed commits"
+expect_status "FAILED (1 step(s): chezmoi unpushed commits)" "unpushed commits"
+expect_out "holds 2 commit(s) that are not pushed" "unpushed commits"
 
 echo "==> the heartbeat stops by itself when the run is killed"
 make_home

@@ -48,6 +48,11 @@ set -uo pipefail
 
 FAILED=()
 
+# 0 once a run has failed to capture files edited on this Mac into the
+# dotfiles repository. The Brewfile dump is skipped then, because it would
+# overwrite an edit to ~/Brewfile that exists nowhere else.
+LOCAL_EDITS_CAPTURED=1
+
 # Shell tracing is switched off wherever the Pushover credentials are read or
 # used, and back on afterwards when DEBUG asked for it.
 trace_off() {
@@ -101,7 +106,7 @@ pushover() {
 }
 
 sync_dotfiles() {
-    local cz_src status_out line
+    local cz_src status_out line drift unpushed
     local local_edits=()
 
     if ! command -v chezmoi >/dev/null 2>&1 || [ ! -d "$(chezmoi source-path 2>/dev/null)" ]; then
@@ -130,6 +135,7 @@ sync_dotfiles() {
         echo "WARNING: chezmoi source ($cz_src) has uncommitted changes - skipping re-add + apply so autoCommit can't sweep them:"
         git -C "$cz_src" status --short
         FAILED+=("chezmoi re-add/apply skipped (dirty source tree)")
+        LOCAL_EDITS_CAPTURED=0
         return 0
     fi
 
@@ -142,6 +148,7 @@ sync_dotfiles() {
     if ! status_out=$(chezmoi status --include=files --path-style=absolute); then
         echo "ERROR: 'chezmoi status' failed, so local edits cannot be told from pending updates - skipping re-add + apply"
         FAILED+=("chezmoi status")
+        LOCAL_EDITS_CAPTURED=0
         return 0
     fi
     while IFS= read -r line; do
@@ -152,17 +159,33 @@ sync_dotfiles() {
     if [ "${#local_edits[@]}" -gt 0 ]; then
         echo "Re-adding ${#local_edits[@]} file(s) edited on this Mac:"
         printf '  %s\n' "${local_edits[@]}"
-        chezmoi re-add -- "${local_edits[@]}" || FAILED+=("chezmoi re-add")
+        if ! chezmoi re-add -- "${local_edits[@]}"; then
+            FAILED+=("chezmoi re-add")
+            LOCAL_EDITS_CAPTURED=0
+        fi
     fi
     chezmoi apply || FAILED+=("chezmoi apply")
     # Drift after a successful sync means something is still not deployed
     # (e.g. apply refused to overwrite a hand-edited template) - surface it as
     # a failure, not a footnote. Scripts are left out: one that runs on every
     # apply is always listed as pending, so counting it fails every run.
-    if [ -n "$(chezmoi status --exclude=scripts 2>/dev/null)" ]; then
+    # A status that fails has not shown there is no drift.
+    if ! drift=$(chezmoi status --exclude=scripts); then
+        echo "ERROR: 'chezmoi status' failed after the sync, so drift could not be checked"
+        FAILED+=("chezmoi drift check")
+    elif [ -n "$drift" ]; then
         echo "ERROR: chezmoi still reports drift after sync (review with 'chezmoi diff'):"
-        chezmoi status --exclude=scripts
+        printf '%s\n' "$drift"
         FAILED+=("chezmoi drift after sync")
+    fi
+    # A push that failed on an earlier run leaves its commit in the source
+    # clone and nothing retries it: the tree is clean and the live files
+    # match, so later runs would report SUCCESS with the capture unpublished.
+    # A clone with no upstream branch prints nothing here and is left alone.
+    unpushed=$(git -C "$cz_src" rev-list --count '@{upstream}..HEAD' 2>/dev/null)
+    if [ -n "$unpushed" ] && [ "$unpushed" -gt 0 ]; then
+        echo "ERROR: the chezmoi source ($cz_src) holds $unpushed commit(s) that are not pushed - push them from that directory"
+        FAILED+=("chezmoi unpushed commits")
     fi
 }
 
@@ -266,7 +289,11 @@ update_homebrew() {
     # ~/Brewfile is this machine's package list and a chezmoi-managed file
     # (private_Brewfile), so the dump below reaches the dotfiles repo through
     # the next run's `chezmoi re-add`.
-    brew bundle dump --force --file="$HOME/Brewfile" || FAILED+=("brew bundle dump")
+    if [ "$LOCAL_EDITS_CAPTURED" -eq 1 ]; then
+        brew bundle dump --force --file="$HOME/Brewfile" || FAILED+=("brew bundle dump")
+    else
+        echo "WARNING: skipping 'brew bundle dump' - this run could not capture files edited on this Mac, and the dump would overwrite any edit to ~/Brewfile"
+    fi
 
     end_time=$(date +%s)
     printf "Finished Homebrew updates in %s seconds.\n" "$((end_time - start_time))"

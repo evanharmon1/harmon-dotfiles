@@ -21,6 +21,12 @@ usage() {
 
 move() {
     local line="$1" file_location="$2"
+    # Checked first: sed -i can replace a read-only file, and the append after
+    # it would then fail with the line already deleted.
+    if [ ! -f "$file_location" ] || [ ! -w "$file_location" ]; then
+        echo "move_line_to_bottom.sh: $file_location is not a writable file" >&2
+        exit 1
+    fi
     # `@` is the sed delimiter so slashes in the line need no escaping; the
     # leading backslash is what makes sed accept a custom delimiter.
     gsed -i'.bak' --follow-symlinks -e "\@$line@d" "$file_location" || exit 1
@@ -28,7 +34,10 @@ move() {
     if [ -s "$file_location" ] && [ -n "$(tail -c 1 "$file_location")" ]; then
         echo >>"$file_location"
     fi
-    echo "$line" >>"$file_location"
+    if ! echo "$line" >>"$file_location"; then
+        echo "move_line_to_bottom.sh: could not append to $file_location; the file as it was is $file_location.bak" >&2
+        exit 1
+    fi
     echo "Moved '$line' to bottom of '$file_location'"
 }
 
