@@ -115,6 +115,22 @@ It never touches:
 
 It never uses `sudo`. See [docs/guides/disk-cleanup.md](docs/guides/disk-cleanup.md).
 
+## Mac updates and new-Mac setup
+
+`updateMac.sh` is deployed to `~/.local/bin` on macOS. One run syncs these
+dotfiles (`chezmoi` pull, re-add, apply), backs up app settings with `mackup`,
+and upgrades Mac App Store apps, Homebrew packages and pipx tools. It logs
+every run under `~/.log/updateMac/` and exits 1 when a step that means real
+breakage fails. See [docs/guides/update-mac.md](docs/guides/update-mac.md).
+
+[docs/guides/new-mac.md](docs/guides/new-mac.md) is the checklist for setting
+up a new Mac, from a fresh macOS install to a working machine.
+
+Three small utilities are deployed beside it: `check_for_pattern.sh` (find
+file names matching a pattern; exits 1 on a match), and on macOS
+`getSystemInfo.sh` (network, kernel, hardware and OS details) and
+`move_line_to_bottom.sh` (move one line of a file to its end).
+
 ## Testing
 
 See [docs/architecture/tests.md](docs/architecture/tests.md). Tests live in `tests/`; CI runs the

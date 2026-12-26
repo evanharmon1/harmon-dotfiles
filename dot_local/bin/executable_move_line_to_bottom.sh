@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# move_line_to_bottom.sh — move one line of text from wherever it sits in a
+# file to the end of that file. For shell startup lines that have to run last.
+#
+# Managed by chezmoi from harmon-dotfiles
+# (dot_local/bin/executable_move_line_to_bottom.sh) and deployed to
+# ~/.local/bin/move_line_to_bottom.sh on macOS only. It needs GNU sed as
+# `gsed` (Homebrew's gnu-sed), which follows a symlinked file to its target.
+#
+# Usage: move_line_to_bottom.sh '<single-line string>' <path to file>
+# Wrap the string in single quotes and give the file's full path, not ~/.
+# The line is matched as a sed pattern, so regex characters in it are live.
+# The file as it was is kept beside it as <file>.bak.
+#
+# Example (send a line to the end of .zshrc):
+#   move_line_to_bottom.sh 'source "$HOME/.fig/shell/zshrc.post.zsh"' "$HOME/.zshrc"
+
+usage() {
+    echo "move_line_to_bottom.sh 'single-line string' 'path to file'"
+}
+
+move() {
+    local line="$1" file_location="$2"
+    # `@` is the sed delimiter so slashes in the line need no escaping; the
+    # leading backslash is what makes sed accept a custom delimiter.
+    gsed -i'.bak' --follow-symlinks -e "\@$line@d" "$file_location" || exit 1
+    echo "$line" >>"$file_location"
+    echo "Moved '$line' to bottom of '$file_location'"
+}
+
+if [ $# -eq 0 ]; then
+    usage
+    exit 0
+fi
+
+case "${2:-}" in
+help | --help | -h)
+    usage
+    exit 0
+    ;;
+"")
+    usage >&2
+    exit 2
+    ;;
+esac
+
+move "$1" "$2"
