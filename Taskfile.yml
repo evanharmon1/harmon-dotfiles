@@ -128,6 +128,7 @@ tasks:
       - task: test:worktree
       - task: test:session-cleanup
       - task: test:disk-cleanup
+      - task: test:update-mac
       - task: test:hooks
       - task: test:verify-ci-parity
 
@@ -365,6 +366,11 @@ tasks:
     desc: Behavioral test for the Mac disk cleanup script (levels, dry run, report, app/Docker guards, protected paths — fake HOME, stubbed tools)
     cmds:
       - ./scripts/test-disk-cleanup.sh
+
+  test:update-mac:
+    desc: Behavioral test for the Mac update script (step order, which failures fail the run, chezmoi sync guards, missing tools, Pushover, log pruning — fake HOME, stubbed tools)
+    cmds:
+      - ./scripts/test-update-mac.sh
 
   test:session-cleanup:
     desc: Behavioral test for audit:session-artifacts / clean:branches / clean:worktree-records (evidence-gated deletion + negative controls, in a throwaway fixture repo)
