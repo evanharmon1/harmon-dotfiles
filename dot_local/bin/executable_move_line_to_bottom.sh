@@ -24,6 +24,10 @@ move() {
     # `@` is the sed delimiter so slashes in the line need no escaping; the
     # leading backslash is what makes sed accept a custom delimiter.
     gsed -i'.bak' --follow-symlinks -e "\@$line@d" "$file_location" || exit 1
+    # A last line with no newline would get the moved text glued onto it.
+    if [ -s "$file_location" ] && [ -n "$(tail -c 1 "$file_location")" ]; then
+        echo >>"$file_location"
+    fi
     echo "$line" >>"$file_location"
     echo "Moved '$line' to bottom of '$file_location'"
 }

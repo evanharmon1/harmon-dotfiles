@@ -76,7 +76,8 @@ Three guards keep the sync from doing damage:
 - **Drift left after the sync is a failure.** If `chezmoi status` still lists
   files after `apply`, something did not deploy. The usual cause is a
   hand-edited template: `re-add` cannot capture those, so edit them at the
-  source with `chezmoi edit <file>`. Review with `chezmoi diff`.
+  source with `chezmoi edit <file>`. Review with `chezmoi diff`. Scripts are
+  not counted: one that runs on every apply is always listed as pending.
 
 ### The Brewfile
 
@@ -135,6 +136,8 @@ different file.
 - **`re-add` names the files edited on this Mac** instead of running bare.
   Run bare after a pull, as it was, it put this Mac's old copy of any file a
   merged change had just updated back into the repository.
+- **The drift check ignores scripts.** It used to count the script that runs
+  on every apply, so every run on a Mac with that script reported `FAILED`.
 - **Notifications carry no icon.** The icon files stayed behind.
 - **The mackup heartbeat stops with the backup.** Its pending `sleep` used to
   outlive the step.

@@ -155,6 +155,15 @@ This deploys the shell configuration, `~/Brewfile`, and the scripts in
 caffeinate -disu brew bundle --file="$HOME/Brewfile"
 ```
 
+- [ ] Install this repository's git hooks. `updateMac.sh` and every
+  `chezmoi re-add` commit and push to this public repository, and the
+  pre-push hook is what scans those commits for secrets first. A fresh clone
+  has no hooks until this runs:
+
+```sh
+cd ~/git/harmon-dotfiles && task install:hooks
+```
+
 ### 6. Finish the shell
 
 The managed `.zshrc` loads oh-my-zsh and two plugins that are not part of it.
@@ -660,10 +669,10 @@ machine.
 
 ed25519 is newer and better, but some hosts do not accept it by default.
 
-- [ ] `ssh-keygen -t ed25519 -C "id_personal"`
-- [ ] `ssh-keygen -t rsa -b 4096 -C "id_personal_rsa"`
-- [ ] `ssh-keygen -t ed25519 -C "id_<work_name>"`
-- [ ] `ssh-keygen -t rsa -b 4096 -C "id_<work_name>_rsa"`
+- [ ] `ssh-keygen -t ed25519 -f ~/.ssh/id_personal -C "id_personal"`
+- [ ] `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_personal_rsa -C "id_personal_rsa"`
+- [ ] `ssh-keygen -t ed25519 -f ~/.ssh/id_<work_name> -C "id_<work_name>"`
+- [ ] `ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_<work_name>_rsa -C "id_<work_name>_rsa"`
 - [ ] Save them in 1Password
 
 ### Add the keys to the Apple keychain

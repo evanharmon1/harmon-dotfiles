@@ -157,10 +157,11 @@ sync_dotfiles() {
     chezmoi apply || FAILED+=("chezmoi apply")
     # Drift after a successful sync means something is still not deployed
     # (e.g. apply refused to overwrite a hand-edited template) - surface it as
-    # a failure, not a footnote.
-    if [ -n "$(chezmoi status 2>/dev/null)" ]; then
+    # a failure, not a footnote. Scripts are left out: one that runs on every
+    # apply is always listed as pending, so counting it fails every run.
+    if [ -n "$(chezmoi status --exclude=scripts 2>/dev/null)" ]; then
         echo "ERROR: chezmoi still reports drift after sync (review with 'chezmoi diff'):"
-        chezmoi status
+        chezmoi status --exclude=scripts
         FAILED+=("chezmoi drift after sync")
     fi
 }
@@ -175,19 +176,25 @@ backup_app_settings() {
 
     # Mackup prints nothing for its entire runtime (typically 15+ minutes,
     # sometimes hours), which reads as a hang in Raycast. Announce that up
-    # front and print a heartbeat every 60s so the run is visibly alive.
+    # front and print a heartbeat every 60s so the run is visibly alive. The
+    # heartbeat wakes every 5s to check that this run still exists, so a run
+    # that is killed does not leave it looping behind.
     echo "Mackup backup starting - typically 15+ min (sometimes hours); mackup itself is silent while it works, the heartbeat below confirms the run is alive."
     mackup_start=$(date +%s)
     (
         # Take the pending sleep down with the heartbeat, so nothing started
         # here outlives the backup holding the run's output open.
         sleep_pid=""
+        ticks=0
         trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null; exit 0' TERM
-        while true; do
-            sleep 60 &
+        while kill -0 "$$" 2>/dev/null; do
+            sleep 5 &
             sleep_pid=$!
             wait "$sleep_pid"
-            echo "  ...mackup backup still running ($(($(date +%s) - mackup_start))s elapsed - $(date +%T))"
+            ticks=$((ticks + 1))
+            if [ $((ticks % 12)) -eq 0 ]; then
+                echo "  ...mackup backup still running ($(($(date +%s) - mackup_start))s elapsed - $(date +%T))"
+            fi
         done
     ) &
     heartbeat_pid=$!

@@ -30,7 +30,7 @@ mkdir -p "$bin" "$sysbin"
 
 # ── base utilities ──────────────────────────────────────────────────
 
-for tool in bash env date mkdir tee ln find sort tail rm wc tr sleep cat; do
+for tool in bash env date mkdir tee ln find sort tail rm wc tr cat; do
     tool_path="$(command -v "$tool")" || fail "base utility '$tool' is not on PATH"
     ln -s "$tool_path" "$sysbin/$tool"
 done
@@ -58,7 +58,7 @@ stub_fails() {
 }
 EOF
 
-for tool in brew mackup pipx terminal-notifier caffeinate; do
+for tool in brew pipx terminal-notifier caffeinate; do
     cat >"$bin/$tool" <<'EOF'
 #!/usr/bin/env bash
 . "$STUB_LIB"
@@ -66,6 +66,25 @@ stub_fails && exit 1
 exit 0
 EOF
 done
+
+# MACKUP_KILLS_RUN makes the backup step the moment the run is killed.
+cat >"$bin/mackup" <<'EOF'
+#!/usr/bin/env bash
+. "$STUB_LIB"
+stub_fails && exit 1
+[ -z "${MACKUP_KILLS_RUN:-}" ] || kill -TERM "$PPID"
+exit 0
+EOF
+
+# The script's only sleep is the mackup heartbeat's. This one lasts 60s
+# whatever it was asked for, so a run that waits on it is plainly slow, unless
+# STUB_SLEEP says otherwise. Each start is recorded in $SLEEP_PIDS.
+real_sleep="$(command -v sleep)" || fail "base utility 'sleep' is not on PATH"
+cat >"$bin/sleep" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$\$" >>"\${SLEEP_PIDS:-/dev/null}"
+exec "$real_sleep" "\${STUB_SLEEP:-60}"
+EOF
 
 cat >"$bin/mas" <<'EOF'
 #!/usr/bin/env bash
@@ -83,8 +102,10 @@ exec "$@"
 EOF
 
 # CZ_SRC is the source path it reports, CZ_LOCAL_EDITS what the per-file
-# `status --include=files` query prints, CZ_DRIFT what a bare `status` prints,
-# and CZ_APPLY_CLOBBERS a file `apply` overwrites in place.
+# `status --include=files` query prints, CZ_DRIFT what is still pending after
+# an apply, and CZ_APPLY_CLOBBERS a file `apply` overwrites in place. Like the
+# real repository, it has a script that runs on every apply, which a `status`
+# that does not exclude scripts always lists.
 cat >"$bin/chezmoi" <<'EOF'
 #!/usr/bin/env bash
 . "$STUB_LIB"
@@ -92,11 +113,14 @@ stub_fails && exit 1
 case "${1:-}" in
 source-path) printf '%s\n' "$CZ_SRC" ;;
 status)
-    if [ "$#" -gt 1 ]; then
-        [ -z "${CZ_LOCAL_EDITS:-}" ] || printf '%s\n' "$CZ_LOCAL_EDITS"
-    else
+    case "${2:-}" in
+    --include=files) [ -z "${CZ_LOCAL_EDITS:-}" ] || printf '%s\n' "$CZ_LOCAL_EDITS" ;;
+    --exclude=scripts) [ -z "${CZ_DRIFT:-}" ] || printf '%s\n' "$CZ_DRIFT" ;;
+    *)
         [ -z "${CZ_DRIFT:-}" ] || printf '%s\n' "$CZ_DRIFT"
-    fi
+        printf ' R .chezmoiscripts/every-apply.sh\n'
+        ;;
+    esac
     ;;
 apply) [ -z "${CZ_APPLY_CLOBBERS:-}" ] || printf 'echo CLOBBERED\nexit 99\n' >"$CZ_APPLY_CLOBBERS" ;;
 esac
@@ -233,6 +257,7 @@ expect_order "clean run" \
     "chezmoi git -- pull --autostash --rebase" \
     "chezmoi status --include=files --path-style=absolute" \
     "chezmoi apply" \
+    "chezmoi status --exclude=scripts" \
     "mackup backup --force" \
     "mas upgrade" \
     "brew update" \
@@ -249,8 +274,8 @@ grep -q '^curl ' "$calls" && fail "clean run: Pushover was called with no creden
 [ -L "$home/.log/updateMac/latest.log" ] || fail "clean run: latest.log is not a symlink"
 grep -Fq "Finished updateMac.sh [SUCCESS]" "$home/.log/updateMac/latest.log" ||
     fail "clean run: the per-run log does not hold the run's output"
-# The mackup heartbeat sleeps 60s at a time. A run that waits for that sleep
-# after the backup has finished shows up here as a minute, not a second.
+# The stubbed sleep lasts 60s. A run that waits for the mackup heartbeat's
+# sleep after the backup has finished shows up here as a minute, not a second.
 [ "$SECONDS" -lt 30 ] || fail "clean run took ${SECONDS}s: something outlived its step"
 
 echo "==> a failed formula upgrade fails the run, and the later steps still run"
@@ -342,6 +367,26 @@ run CZ_DRIFT=" M .zshrc"
 expect_rc 1 "drift"
 expect_status "FAILED (1 step(s): chezmoi drift after sync)" "drift"
 expect_out "ERROR: chezmoi still reports drift after sync" "drift"
+
+echo "==> the heartbeat stops by itself when the run is killed"
+make_home
+set +e
+env -i HOME="$home" PATH="$run_path" TERM=dumb \
+    STUB_LIB="$tmp/stub-lib.sh" CALLS="$calls" CZ_SRC="$home/src" \
+    CURL_STDIN="$home/curl-stdin" SLEEP_PIDS="$home/sleep-pids" STUB_SLEEP=1 \
+    MACKUP_KILLS_RUN=1 bash "$script_under_test" >"$home/out.txt" 2>&1
+rc=$?
+set -e
+expect_rc 143 "killed run"
+: >>"$home/sleep-pids"
+# Any sleep already started ends within a second. A heartbeat that is still
+# looping keeps starting new ones.
+sleep 3
+sleeps_then="$(wc -l <"$home/sleep-pids")"
+sleep 2
+sleeps_now="$(wc -l <"$home/sleep-pids")"
+[ "$sleeps_then" -eq "$sleeps_now" ] ||
+    fail "killed run: the mackup heartbeat kept running after the run was killed"
 
 echo "==> an uninitialized chezmoi is skipped, not failed"
 run CZ_SRC="$tmp/no-such-source"
