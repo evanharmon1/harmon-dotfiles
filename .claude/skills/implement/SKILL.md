@@ -374,8 +374,15 @@ Two further obligations that are easy to defer and expensive to defer:
 ## 5. Definition-of-done gate
 
 When the change feels complete, run the repo's definition-of-done gate —
-`task verify` where it exists — and loop edit → verify until it is green.
-Actually run it and read the exit code; "should pass" is not a result.
+`task verify` (`[gates].round_code`) where it exists — and loop edit → verify
+until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
+(default unbounded). Actually run it and read the exit code; "should pass" is
+not a result.
+
+Any resolved `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates`
+value is policy the orchestrator and agent follow, never enforced by a separate
+command; see step 8's **Gate the exact commit that will travel** rule for what
+a spent budget permits and when to escalate.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -570,20 +577,43 @@ on with the inline procedure.
    own task target** so — for a `scripts/finder-review.sh` finder, for
    example `task challenge:copilot -- --model <model> --envelope --run-id …
    --head … --stage challenge --round <n> --slot <finder> --tier <challenger
-   tier> --record-dir <record> --base <default branch>`. The bare `task
-   challenge` / `task review` targets run Codex, whose envelope mode fails
-   closed today (harmon-devkit#1365), so for every Codex finder run the task
-   as usual and have the
+   tier> --record-dir <record> --base <default branch>`. For a finder of kind
+   `agent`, unless the rule on changed paths in `review/SKILL.md` makes it
+   unavailable, run the stage's own task, `task challenge -- --finder <finder>
+   --policy <record>/policy.json` or `task review -- --finder <finder>
+   --policy <record>/policy.json`, with the same envelope flags for that stage,
+   and as `--tier` the tier that file's `finder_models` resolves for it. It
+   runs only with the envelope flags. Its harness and prompt file come from the
+   registry at the merge base, its model from that policy file. It prints a file
+   under `<record>/candidates/`, which the receipt publishes, so a refused one
+   does not occupy the slot; the other runners still write into `passes/`
+   directly. The task command prints Task's own lines and the runner's messages
+   around that path: take the one line that names a file under
+   `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which
+   prints only the path. A line that starts with `unavailable:` means that no
+   review ran.
+   Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
+   Codex finder run the stage's task without the envelope flags, but name the
+   finder and the run's policy: `task challenge -- --finder <finder> --policy
+   <record>/policy.json` or `task review -- --finder <finder> --policy
+   <record>/policy.json`. The bare task runs every finder of the stage, at the
+   default rigor, and is refused when one of them is an agent finder. Have the
    `challenger`/`reviewer` role agent assemble `result.<role>` from its output,
    or, where the harness has no role agent, assemble it yourself the way the
    role would: decode the finder's badges against its registry `severity_map`,
    and set `producer` to **your own** harness, model and tier — the finder's
-   CLI did not produce the envelope. That last option exists only when your
+   CLI did not produce the envelope. The producer is always whoever made the
+   judgements in the envelope: the CLI, where a runner had it answer with the
+   payload, and the role agent (or you), where it read a CLI's text. Give a
+   role agent the current time with its dispatch; one without a clock copies
+   it into `produced_at`. Assembling it yourself is possible only when your
    own tier is **at least the run's resolved tier for that role**
    (`policy.json` `roles.<challenger|reviewer>.tier`); below it, dispatch the
    role agent. Then `receipt --pass <file>`. It admits only a **completed**
    pass of the stage's own role (`challenger` for challenge, `reviewer` for
-   review), produced at no lower than that resolved tier, for a
+   review), produced at no lower than that resolved tier or, for an agent
+   finder, whatever that tier is, on exactly the harness, model and tier that
+   `policy.json` resolved for that finder, for a
    **configured** slot of the **active**
    stage's **next unadjudicated** round, reviewing the branch's **current
    head**, produced inside the stage's span; anything else is refused with
@@ -628,7 +658,25 @@ on with the inline procedure.
       specifies — `render-dev-flow.sh round-table`, one fenced JSON
       projection, `review/assets/post-evidence.sh` with the identity's
       `--generation` and `--active-state` and the same `--actor-id`.
-5. **Advance and hand off.** Leave a stage with `transition --stage <next>
+   **Directives first.** Before dispatching any pass — the first round, the
+   next round, or a round after a fix — read `run-record.mjs directive-state
+   --run-id <run_id>` (read-only, no lock; dev-flow-support § Human workflow
+   directives). If the stage is listed under `ended_stages`, or `cancelled`
+   is set, dispatch nothing: the writer refuses its receipt and the exit
+   engine answers `stage-ended-by-directive`. When the operator stops, skips
+   or redirects a stage, or cancels, record it with `run-record.mjs directive`
+   (verbatim instruction, actor, source, `--head "$(git rev-parse HEAD)"`)
+   **before** the transition it authorizes, after adjudicating any receipted
+   round of the stage it ends.
+5. **Advance and hand off.** First re-read `run-record.mjs directive-state
+   --run-id <run_id>` — on every transition, and always after a resume or
+   context compaction. A `pending_destination` is where the run goes next, by
+   the fix path at most; a stage under `ended_stages` is never entered again
+   without a newer directive naming it; a `cancelled` run only closes
+   `--outcome abandoned` (step 6). An ended stage is left on the directive's
+   authority (`--exit "ended by directive #<seq>"`) rather than on an advance
+   verdict, and its carried findings stay unchecked deferred work.
+   Leave a stage with `transition --stage <next>
    --exit "<rule>: <detail>"` (the next enabled stage — `review` after
    `challenge` only when review's cap is above 0 — otherwise `security`;
    `integration` once the draft PR exists), and `bind-pr` the draft.
@@ -658,7 +706,10 @@ on with the inline procedure.
 6. **End the run either way.** A run that stops short of promotion — a
    `capped` or `diverging` stage, an escalation, an abandoned change — is
    ended with `close --outcome capped|escalated|abandoned --exit "<why>"`
-   (every adjudicated round's evidence marker must already be posted). After
+   (every adjudicated round's evidence marker must already be posted, except
+   `--outcome abandoned` with `--ruling <file>` for a run whose round cannot
+   be published and that the maintainer rules is to end — see `review/SKILL.md`,
+   "Abandoning a run that cannot be published"). After
    `promote` or `close`, release the slate lock: `run-record.mjs lock release
    --slate <slate_id> --session <session> --owner-token <token>`. The writer
    retires the matching active pointer after the validated terminal write and
@@ -709,11 +760,23 @@ publishing.
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
   Where anything changed since `task verify` last ran, re-run it with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit. Where the fix followed a step 7
-  **security** finding, also re-run `task security` against that same
-  commit — a security-only marker never authorizes code changed after the
-  last green definition-of-done gate, and `task verify` does not itself
-  exercise the security checks.
+  untracked files the push would then omit. A resolved full-gate budget
+  (`[rounds.*].full_gate_runs`) is a ceiling on how many times the full gate
+  is run for an issue and changes no gate requirement: when a push still
+  requires the full gate under the repository's policy and the budget is
+  spent, stop and escalate (do not push and do not substitute a lighter gate
+  on your own). A lighter gate (`[gates].round_docs` plus targeted tests for
+  touched files plus `[gates].secret_scan`) covers that push only where the
+  repository's agent instructions, or an attributable operator instruction for
+  this run, say a spent budget permits it — then gate the changed commit on
+  that lighter gate with a **clean tree** and record in the pull request body
+  which commit the last full gate ran on, what changed since, and whose
+  instruction permits it. If the last full gate was red or indeterminate, a
+  spent budget means blocked (a lighter gate never turns a red full gate into
+  a pass). Where the fix followed a step 7 **security** finding, still re-run
+  `task security` against that same commit — a security-only marker never
+  authorizes code changed after the last green definition-of-done gate, and
+  `task verify` does not itself exercise the security checks.
 - Conventional-commit message and PR title, per the repo's commitlint config.
   Watch for repo-specific title rules that gate a release — harmon-init
   requires a `fix:`/`feat:` title on any PR touching `template/`, and its

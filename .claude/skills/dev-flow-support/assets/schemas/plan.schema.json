@@ -315,7 +315,20 @@
             "integration": { "type": "integer", "minimum": 0 },
             "remediation": { "type": "integer", "minimum": 0 },
             "min_rounds": { "type": "integer", "minimum": 0 },
-            "wall_clock_min": { "type": "integer", "minimum": 1 }
+            "wall_clock_min": { "type": "integer", "minimum": 1 },
+            "full_gate_runs": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
+          }
+        },
+        "gates": {
+          "description": "Optional full-gate concurrency ceiling and gate target names resolved for this plan.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["round_code", "round_docs", "secret_scan"],
+          "properties": {
+            "round_code": { "type": "string", "minLength": 1 },
+            "round_docs": { "type": "string", "minLength": 1 },
+            "secret_scan": { "type": "string", "minLength": 1 },
+            "max_concurrent_full_gates": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
           }
         },
         "breadth": {
@@ -331,15 +344,16 @@
         "strategy": { "type": "string", "minLength": 1 },
         "strategy_source": { "type": "string", "minLength": 1 },
         "role_tiers": {
+          "description": "One tier_order rung per role. 'local' is the deprecated alias of 'micro' (harmon-devkit#2518), accepted so a record written at an older pin still validates.",
           "type": "object",
           "additionalProperties": false,
           "required": ["orchestrator", "implementer", "challenger", "reviewer", "integrator"],
           "properties": {
-            "orchestrator": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "implementer": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "challenger": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "reviewer": { "enum": ["local", "economy", "standard", "frontier", "apex"] },
-            "integrator": { "enum": ["local", "economy", "standard", "frontier", "apex"] }
+            "orchestrator": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "implementer": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "challenger": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "reviewer": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] },
+            "integrator": { "enum": ["micro", "economy", "standard", "frontier", "apex", "local"] }
           }
         },
         "operator_pins": { "type": "array", "items": { "type": "string", "minLength": 1 } }
