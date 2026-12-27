@@ -1076,6 +1076,40 @@ ambiguousPolicy.profile = addition(4).profile
 resolved.refuse('add-issue', { input: ambiguousPolicy, flags: policyFlags }, /not both/)
 console.log('  PASS: additions and done-with-addition project complete resolver JSON identically to lane-init')
 
+// #2514: every lane carries the slate's pins, whichever command records its profile.
+const pinned = fixture()
+const intake = (...args) => execFileSync(process.execPath, [join(assets, '../../orchestrate/assets/intake.mjs'), ...args, '--repo-root', pinned.repo], { encoding: 'utf8' })
+const intakeAnswers = join(pinned.repo, 'answers.json')
+writeFileSync(intakeAnswers, JSON.stringify({ mode: 'customize', answers: { 'session-end': '3 merge-ready', 'full-gates-per-issue': 1, 'full-gates-at-once': 2 } }))
+const intakePins = JSON.parse(intake('pins', '--answers', intakeAnswers, '--at', '2026-12-22'))
+const laneResolved = [...intakePins.filter((pin) => pin.startsWith('intake full-gates-')), 'intake rigor = {"answer":"deep","default":"standard"}']
+assert.equal(laneResolved.length, 3)
+const slatePins = [...intakePins.filter((pin) => !laneResolved.includes(pin)), 'operator: two lanes']
+assert.equal(slatePins.length, 3)
+const slateGatePin = 'gate full_gate_runs=1 (baseline unbounded; source operator)'
+pinned.plan.policy = { ...pinned.plan.policy, operator_pins: [...slatePins, slateGatePin, ...laneResolved] }
+const pinnedPolicy = join(pinned.repo, 'policy.json')
+writeFileSync(pinnedPolicy, JSON.stringify(fullPolicy))
+const pinsOf = (plan, lane) => plan.lane_profiles.find((entry) => entry.lane === lane).policy.operator_pins
+pinned.refuse('genesis', { input: { ...pinned.plan, policy: { ...pinned.plan.policy, operator_pins: 'text' } } }, /operator_pins/)
+let pinnedPlan = pinned.ok('genesis', { input: pinned.plan })
+assert.deepEqual(pinsOf(pinnedPlan, 'l1'), slatePins)
+assert.deepEqual(pinnedPlan.policy, pinned.plan.policy)
+// A new session reads the answers back from the plan genesis wrote, and asks nothing.
+assert.deepEqual(JSON.parse(intake('questions', '--slate', 's')).questions, [])
+assert.match(intake('resume', '--slate', 's'), /^Session card: customized, 2026-12-22\n[^]*\n\* session-end: 3 merge-ready \(default slate-done\)\n[^]*\n\* rigor: deep \(default standard\)\n/)
+pinnedPlan = pinned.ok('add-issue', { input: resolvedAddition(2), flags: ['--policy', pinnedPolicy] })
+assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
+assert.doesNotThrow(() => lanePolicyProjection(pinnedPlan, pinnedPlan.lanes.find((lane) => lane.lane === 'l2'), pinnedPolicy))
+const ownPins = addition(3)
+// A profile that copied the slate's pins sheds its answers about rigor and full gates, and keeps its gate pin.
+ownPins.profile.policy = { ...ownPins.profile.policy, operator_pins: ['lane only', ...laneResolved, slatePins[1], slateGatePin] }
+pinnedPlan = pinned.ok('add-issue', { input: ownPins })
+assert.deepEqual(pinsOf(pinnedPlan, 'l3'), ['lane only', slatePins[1], slateGatePin, slatePins[0], slatePins[2]])
+pinnedPlan = pinned.ok('replace-unprovisioned', { flags: ['--lane', 'l2', '--run-id', 'fresh-l2', '--policy', pinnedPolicy] })
+assert.deepEqual(pinsOf(pinnedPlan, 'l2'), slatePins)
+console.log('  PASS: genesis, added and replaced lanes inherit the slate pins, never those about rigor or the gate budget')
+
 // Run/profile replacement is one validated revision and is closed once provisioned.
 const replacement = fixture()
 const operatorPins = ['Do not terminate any process', 'Preserve the existing deployment configuration']
@@ -3094,5 +3128,41 @@ jq -e '(.ready | map(.issue)) == [3] and (.waiting | map(.issue)) == [2, 4]
   and (.waiting[] | select(.issue == 4) | .lane == "lane-4" and (.reasons | index("prerequisite 3 is not done (any closed issue counts as done)")) != null)' <<<"$ready_after" >/dev/null ||
     fail "ready after the overlap is wrong: $ready_after"
 pass "an overlap is recorded between unprovisioned lanes and ready holds the later lane"
+
+# review-r3-codex-verification-1 (#2502): planPolicy preserves recorded operator_pins
+# verbatim (including duplicates) when no gate override is present, and appends only
+# gate pins not already recorded.
+node --input-type=module - "$writer" <<'NODE'
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+const { planPolicy } = await import(pathToFileURL(process.argv[2]))
+const basePolicy = {
+  rigor: { level: 'standard', source: 'default_rigor' },
+  rounds: { challenge: 3, review: 3, integration: 4, remediation: 4, min_rounds: 1, wall_clock_min: 720, full_gate_runs: null },
+  breadth: { max_agent_runs: 6, max_parallel_agents: 3, max_in_flight: 3 },
+  gates: { round_code: 'verify', round_docs: 'check', secret_scan: 'security:secrets', max_concurrent_full_gates: null },
+  strategy: { name: 'plan' },
+  roles: {
+    orchestrator: { tier: 'frontier' },
+    implementer: { tier: 'standard' },
+    challenger: { tier: 'frontier' },
+    reviewer: { tier: 'standard' },
+    integrator: { tier: 'economy' },
+  },
+  disclosures: [],
+}
+const unchanged = planPolicy(basePolicy, { operatorPins: ['dup-pin', 'dup-pin'] })
+assert.deepEqual(unchanged.operator_pins, ['dup-pin', 'dup-pin'])
+const withOverride = planPolicy(
+  {
+    ...basePolicy,
+    rounds: { ...basePolicy.rounds, full_gate_runs: 1 },
+    disclosures: [{ code: 'gate-budget-override', setting: 'full_gate_runs', value: '1', baseline: 'unbounded', source: 'operator' }],
+  },
+  { operatorPins: ['dup-pin', 'dup-pin'] },
+)
+assert.deepEqual(withOverride.operator_pins, ['dup-pin', 'dup-pin', 'gate full_gate_runs=1 (baseline unbounded; source operator)'])
+NODE
+pass "planPolicy preserves duplicated recorded operator_pins unchanged and appends new gate pins"
 
 echo "test-plan-revise: all cases passed"

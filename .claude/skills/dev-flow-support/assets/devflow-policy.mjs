@@ -3,6 +3,8 @@
 // devflow-schema-v3-scopes-v1
 // devflow-rigor-by-risk-v1
 // devflow-finder-evidence-v1
+// devflow-session-defaults-v1
+// devflow-finder-models-v1
 // dev-flow-capability: merge-base-absent-v1
 // (The marker trusted callers select a governing copy by — dev-flow-support
 // SKILL.md, step 0, "First adoption". Keep the line exact.)
@@ -84,6 +86,12 @@ import { parseToml, TomlError } from "./lib/toml-lite.mjs";
 export class PolicyError extends Error {}
 
 const ROUND_KEYS = ["challenge", "review", "integration", "remediation", "min_rounds", "wall_clock_min"];
+export const FULL_GATE_RUNS_MIN = 1;
+export const FULL_GATE_RUNS_MAX = 100;
+export const MAX_CONCURRENT_FULL_GATES_MIN = 1;
+export const MAX_CONCURRENT_FULL_GATES_MAX = 100;
+const GATE_BUDGET_CAPABILITY_MARKER = "devflow-gate-budget-v1";
+const GATE_BUDGET_OPTIONS = ["full-gate-runs", "max-concurrent-full-gates"];
 const BREADTH_KEYS = ["max_agent_runs", "max_parallel_agents", "max_in_flight"];
 const GATE_KEYS = ["round_code", "round_docs", "secret_scan", "pre_pr"];
 const RUN_GATE_KEYS = [...GATE_KEYS, "docs_only_paths"];
@@ -103,6 +111,14 @@ const DEFAULT_REVIEW_TRIGGER = REVIEW_TRIGGERS[0];
 // alone: no other stage requests a review on a PR, so the key anywhere else is
 // a misplaced setting, not a no-op.
 const STAGE_KEYS = ["finders", "finder_fallbacks", "pool"];
+// Per-finder model and effort (harmon-devkit#942). The effort vocabulary is
+// the one scripts/codex-review.sh --reasoning shares with every harness that
+// has an effort axis; `max`/`ultra` stay CLI-only escapes, never policy.
+const FINDER_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
+const FINDER_SETTING_KEYS = ["model", "effort"];
+const FINDER_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// A registry model LINE slug (`astra`, `coder-plus`), never a harness CLI id.
+const MODEL_SLUG_RE = /^[a-z0-9][a-z0-9.-]*$/;
 const PREDICATES = new Set(["no_gating_findings", "provenance_share", "count_rising", "repeat_after_fix"]);
 // specs/config/spec.md "Rigor uses the revised six-level ladder": rigor_order
 // SHALL be exactly this list, weakest to strongest — not merely a nonempty
@@ -121,6 +137,12 @@ const FINDING_CLASSES = new Set(["design", "correctness", "consistency", "harden
 function requireNonNegativeInt(value, label, errorPath) {
   if (!Number.isInteger(value) || value < 0) {
     throw new PolicyError(`${errorPath}: "${label}" must be a non-negative integer, got ${JSON.stringify(value)}`);
+  }
+}
+
+function requireBoundedPositiveInt(value, min, max, label, errorPath) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new PolicyError(`${errorPath}: "${label}" must be an integer between ${min} and ${max}, got ${JSON.stringify(value)}`);
   }
 }
 
@@ -143,6 +165,7 @@ const BUILTIN_GATE_DEFAULTS = {
   secret_scan: "security:secrets",
   pre_pr: "security",
   docs_only_paths: ["**/*.md", "docs/**"],
+  max_concurrent_full_gates: null,
 };
 // Legacy/v1 shapes have no [rounds].remediation or .wall_clock_min at all
 // (remediation is a v2-only finer split of what legacy calls "shepherd";
@@ -156,10 +179,76 @@ const BUILTIN_WALL_CLOCK_MIN_FALLBACK = 240;
 // lanes: the in-flight allowance is three times the Working cap.
 const BUILTIN_BREADTH_DEFAULT = Object.freeze({ policy: "builtin-default", max_agent_runs: 8, max_parallel_agents: 3, max_in_flight: 9 });
 // tier_order is a spec-pinned constant (specs/dev-flow-v2.md § Configuration:
-// "tier_order is local → economy → standard → frontier → apex and is the
+// "tier_order is micro → economy → standard → frontier → apex and is the
 // only definition of one-rung escalation"), not a per-repo choice — using it
 // here is citing the spec, not inventing a default.
-const BUILTIN_TIER_ORDER = Object.freeze(["local", "economy", "standard", "frontier", "apex"]);
+//
+// The bottom rung was renamed from `local` to `micro` (harmon-devkit#2518):
+// it names a capability, the smallest qualified model, hosted or
+// self-hosted; where a model runs is a harness fact. `local` is a deprecated
+// ALIAS for a transition window, and the rule is: a policy's declared
+// tier_order names the bottom rung, and the other spelling, wherever it
+// appears, is an alias for that rung. A policy still declaring the previous
+// ladder therefore resolves exactly as it always did. The alias is removed by
+// harmon-devkit#2521. tier-inputs.mjs imports these, so the
+// consumer and the reader cannot disagree about the ladder or the alias.
+const BOTTOM_TIER = "micro";
+const BOTTOM_TIER_ALIAS = "local";
+export const BUILTIN_TIER_ORDER = Object.freeze([BOTTOM_TIER, "economy", "standard", "frontier", "apex"]);
+export const LEGACY_TIER_ORDER = Object.freeze([BOTTOM_TIER_ALIAS, ...BUILTIN_TIER_ORDER.slice(1)]);
+export const BOTTOM_TIER_SPELLINGS = Object.freeze([BOTTOM_TIER, BOTTOM_TIER_ALIAS]);
+
+function sameLadder(a, b) {
+  return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+// True for exactly the two accepted ladders: the canonical one and the
+// previous one with `local` at the bottom.
+export function isAcceptedTierOrder(order) {
+  return sameLadder(order, BUILTIN_TIER_ORDER) || sameLadder(order, LEGACY_TIER_ORDER);
+}
+
+// The bottom-rung spelling a ladder does NOT declare, or null for a ladder
+// whose bottom rung is neither spelling.
+export function tierAliasOf(ladder) {
+  const bottom = Array.isArray(ladder) ? ladder[0] : undefined;
+  if (bottom === BOTTOM_TIER) return BOTTOM_TIER_ALIAS;
+  if (bottom === BOTTOM_TIER_ALIAS) return BOTTOM_TIER;
+  return null;
+}
+
+// A tier value in the spelling `ladder` declares: the other bottom-rung
+// spelling becomes the ladder's bottom rung, and every other value is
+// returned unchanged.
+export function canonicalTier(value, ladder) {
+  const alias = tierAliasOf(ladder);
+  return alias !== null && value === alias ? ladder[0] : value;
+}
+
+// Two tier values name the same rung: equal, or the two bottom spellings.
+function sameTier(a, b) {
+  return a === b || (BOTTOM_TIER_SPELLINGS.includes(a) && BOTTOM_TIER_SPELLINGS.includes(b));
+}
+
+function tierAliasMessage(value, ladder, where) {
+  return `${where} names "${value}", which this policy's tier_order spells "${ladder[0]}"; it resolves as "${ladder[0]}" (the bottom rung was renamed from "${BOTTOM_TIER_ALIAS}" to "${BOTTOM_TIER}", and "${BOTTOM_TIER_ALIAS}" is a deprecated alias)`;
+}
+
+// Refuse a tier_order that is not one of the two accepted ladders, always
+// naming the canonical one.
+function requireAcceptedTierOrder(tierOrder) {
+  if (isAcceptedTierOrder(tierOrder)) return;
+  const canonical = `[${BUILTIN_TIER_ORDER.join(", ")}]`;
+  const got = Array.isArray(tierOrder) ? `, got [${tierOrder.join(", ")}]` : "";
+  if (Array.isArray(tierOrder) && BOTTOM_TIER_SPELLINGS.every((s) => tierOrder.includes(s))) {
+    throw new PolicyError(
+      `policy's tier_order names both "${BOTTOM_TIER}" and "${BOTTOM_TIER_ALIAS}", which are one rung ("${BOTTOM_TIER_ALIAS}" is the deprecated alias of "${BOTTOM_TIER}"); it must be exactly ${canonical} (weakest to strongest)${got}`,
+    );
+  }
+  throw new PolicyError(
+    `policy's tier_order must be exactly ${canonical} (weakest to strongest; "${BOTTOM_TIER_ALIAS}" in place of "${BOTTOM_TIER}" is accepted as a deprecated alias)${got}`,
+  );
+}
 // The issue-classification scales the [tier.matrix] is keyed by
 // (ADR 2026-09-30 D2): rows are Complexity, columns Risk. Like tier_order they
 // are vocabulary, not a per-repo choice; only the cells are retunable.
@@ -184,6 +273,7 @@ const BUILTIN_ABSENT_ROUNDS = Object.freeze({
   remediation: 4,
   min_rounds: 1,
   wall_clock_min: 720,
+  full_gate_runs: null,
   shared_budget: false,
 });
 const BUILTIN_ABSENT_BREADTH = Object.freeze({
@@ -261,6 +351,223 @@ const BUILTIN_STRATEGY_DEFAULT = Object.freeze({
   delegation: "none",
 });
 
+// ── Session defaults — orchestrate start-of-session intake defaults (#2511) ──
+// Optional [session_defaults] table governing how an orchestration session
+// behaves around the execution policy (dispatch order, slot refill, mid-session
+// additions, usage-limit behavior, follow-up filing, additive always-ask
+// triggers, lane permission prompts, escalation channel, post-merge teardown,
+// retro, status board posting cadence, and status board style).
+//
+// Session behavior only — never gates: no key or value here may skip a
+// deterministic gate, a handoff-check condition, or a mandatory human approval.
+// Enumerations are closed so gate-bypassing or approval-skipping settings
+// (such as a permission prompt mode that widens to always-allow, or removing
+// mandatory human approvals from always_ask) are unrepresentable and refused.
+//
+// An operator's per-slate intake answer overrides these defaults (and any
+// off-default selection is disclosed in the PR body). Under the merge-base
+// rule, a branch editing [session_defaults] is governed by the merge-base
+// copy once a reader that knows [session_defaults] is the merge-base reader.
+export const SESSION_DEFAULT_ENUMS = Object.freeze({
+  dispatch_order: Object.freeze([
+    "orchestrator-choice",
+    "highest-impact",
+    "largest",
+    "smallest",
+    "priority-labels",
+    "as-listed",
+  ]),
+  mid_session_additions: Object.freeze(["none", "same-milestone", "any-ready", "ask"]),
+  on_usage_limit: Object.freeze(["pause-until-reset", "switch-family", "wrap-up"]),
+  follow_up_filing: Object.freeze(["required-only", "anything-useful", "ask-each-time"]),
+  always_ask: Object.freeze([
+    "scope-changes",
+    "cap-overrides",
+    "fence-expansions",
+    "family-fallback",
+    "follow-up-issues",
+    "off-default-rigor",
+  ]),
+  lane_permission_prompts: Object.freeze(["single-approval-only", "ask-operator"]),
+  escalation_channel: Object.freeze(["chat-only", "push-notification"]),
+  status_board_style: Object.freeze(["combined", "table-only", "cards-only"]),
+});
+
+// Mandatory human approvals that always_ask may extend, never remove.
+export const SESSION_DEFAULT_MANDATORY_ALWAYS_ASK = Object.freeze(["scope-changes", "cap-overrides"]);
+
+export const SESSION_DEFAULT_BOUNDS = Object.freeze({
+  status_board_cadence_minutes: Object.freeze({ min: 1, max: 1440 }),
+});
+
+export const SESSION_DEFAULT_TEARDOWN_KEYS = Object.freeze(["branches", "worktrees", "tabs"]);
+
+export const DEFAULT_SESSION_DEFAULTS = Object.freeze({
+  dispatch_order: "orchestrator-choice",
+  refill_freed_slot: true,
+  mid_session_additions: "same-milestone",
+  on_usage_limit: "pause-until-reset",
+  follow_up_filing: "required-only",
+  always_ask: Object.freeze(["scope-changes", "cap-overrides"]),
+  lane_permission_prompts: "single-approval-only",
+  escalation_channel: "push-notification",
+  teardown_after_merge: Object.freeze({
+    branches: true,
+    worktrees: true,
+    tabs: true,
+  }),
+  run_retro: true,
+  status_board_cadence_minutes: 30,
+  status_board_style: "combined",
+});
+
+const SESSION_DEFAULT_KEYS = Object.freeze(Object.keys(DEFAULT_SESSION_DEFAULTS));
+const SESSION_DEFAULT_KEY_SET = new Set(SESSION_DEFAULT_KEYS);
+const SESSION_DEFAULT_TEARDOWN_KEY_SET = new Set(SESSION_DEFAULT_TEARDOWN_KEYS);
+const SESSION_DEFAULT_SCALAR_ENUM_KEYS = Object.freeze([
+  "dispatch_order",
+  "mid_session_additions",
+  "on_usage_limit",
+  "follow_up_filing",
+  "lane_permission_prompts",
+  "escalation_channel",
+  "status_board_style",
+]);
+const SESSION_DEFAULT_BOOL_KEYS = Object.freeze(["refill_freed_slot", "run_retro"]);
+const SESSION_DEFAULT_BOUNDED_INT_KEYS = Object.freeze(["status_board_cadence_minutes"]);
+const RETIRED_RESOLVED_SESSION_DEFAULT_KEYS = new Set([
+  "end_condition",
+  "end_merge_ready_count",
+  "end_wall_clock_minutes",
+]);
+
+function formatUnknownKeys(keys) {
+  return keys
+    .map((key) =>
+      JSON.stringify(key).replace(
+        /[^\x20-\x7E]/g,
+        (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      ),
+    )
+    .join(", ");
+}
+
+function defaultSessionDefaults() {
+  return {
+    ...DEFAULT_SESSION_DEFAULTS,
+    always_ask: [...DEFAULT_SESSION_DEFAULTS.always_ask],
+    teardown_after_merge: { ...DEFAULT_SESSION_DEFAULTS.teardown_after_merge },
+  };
+}
+
+/**
+ * Validate and resolve the optional `[session_defaults]` table.
+ * Absent table or absent keys resolve to DEFAULT_SESSION_DEFAULTS.
+ * Unknown keys, wrong types, out-of-range values, invalid cross-key pairings,
+ * duplicate list entries, or attempts to remove mandatory human approvals throw
+ * PolicyError.
+ */
+export function resolveSessionDefaults(doc) {
+  const resolved = defaultSessionDefaults();
+  if (!doc || !Object.hasOwn(doc, "session_defaults")) {
+    return resolved;
+  }
+  const table = doc.session_defaults;
+  if (!isPlainTable(table)) {
+    throw new PolicyError("[session_defaults] must be a table");
+  }
+  const unknownKeys = Object.keys(table).filter((key) => !SESSION_DEFAULT_KEY_SET.has(key));
+  if (unknownKeys.length > 0) {
+    throw new PolicyError(
+      `[session_defaults] contains unknown key(s): ${formatUnknownKeys(unknownKeys)}; allowed keys are [${SESSION_DEFAULT_KEYS.join(", ")}]`,
+    );
+  }
+  for (const key of SESSION_DEFAULT_SCALAR_ENUM_KEYS) {
+    if (!Object.hasOwn(table, key)) continue;
+    const value = table[key];
+    const allowed = SESSION_DEFAULT_ENUMS[key];
+    if (typeof value !== "string" || !allowed.includes(value)) {
+      throw new PolicyError(
+        `[session_defaults].${key} must be one of [${allowed.join(", ")}], got ${JSON.stringify(value)}`,
+      );
+    }
+    resolved[key] = value;
+  }
+  for (const key of SESSION_DEFAULT_BOOL_KEYS) {
+    if (!Object.hasOwn(table, key)) continue;
+    const value = table[key];
+    if (typeof value !== "boolean") {
+      throw new PolicyError(`[session_defaults].${key} must be a boolean, got ${JSON.stringify(value)}`);
+    }
+    resolved[key] = value;
+  }
+  for (const key of SESSION_DEFAULT_BOUNDED_INT_KEYS) {
+    if (!Object.hasOwn(table, key)) continue;
+    const value = table[key];
+    const { min, max } = SESSION_DEFAULT_BOUNDS[key];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+      throw new PolicyError(
+        `[session_defaults].${key} must be an integer between ${min} and ${max}, got ${JSON.stringify(value)}`,
+      );
+    }
+    resolved[key] = value;
+  }
+  if (Object.hasOwn(table, "always_ask")) {
+    const value = table.always_ask;
+    if (!Array.isArray(value)) {
+      throw new PolicyError(`[session_defaults].always_ask must be an array of strings, got ${JSON.stringify(value)}`);
+    }
+    const allowed = SESSION_DEFAULT_ENUMS.always_ask;
+    const seen = new Set();
+    for (const item of value) {
+      if (typeof item !== "string" || !allowed.includes(item)) {
+        throw new PolicyError(
+          `[session_defaults].always_ask entries must be from [${allowed.join(", ")}], got ${JSON.stringify(item)}`,
+        );
+      }
+      if (seen.has(item)) {
+        throw new PolicyError(`[session_defaults].always_ask contains duplicate entry ${JSON.stringify(item)}`);
+      }
+      seen.add(item);
+    }
+    const missingMandatory = SESSION_DEFAULT_MANDATORY_ALWAYS_ASK.filter((req) => !seen.has(req));
+    if (missingMandatory.length > 0) {
+      throw new PolicyError(
+        `[session_defaults].always_ask cannot remove mandatory human approvals; missing: ${missingMandatory.join(", ")}`,
+      );
+    }
+    resolved.always_ask = [...value];
+  }
+  if (Object.hasOwn(table, "teardown_after_merge")) {
+    const sub = table.teardown_after_merge;
+    if (!isPlainTable(sub)) {
+      throw new PolicyError("[session_defaults].teardown_after_merge must be a table");
+    }
+    const unknownSubKeys = Object.keys(sub).filter((key) => !SESSION_DEFAULT_TEARDOWN_KEY_SET.has(key));
+    if (unknownSubKeys.length > 0) {
+      throw new PolicyError(
+        `[session_defaults].teardown_after_merge contains unknown key(s): ${formatUnknownKeys(unknownSubKeys)}; ` +
+          `allowed keys are [${SESSION_DEFAULT_TEARDOWN_KEYS.join(", ")}]`,
+      );
+    }
+    for (const key of SESSION_DEFAULT_TEARDOWN_KEYS) {
+      if (!Object.hasOwn(sub, key)) continue;
+      if (typeof sub[key] !== "boolean") {
+        throw new PolicyError(
+          `[session_defaults].teardown_after_merge.${key} must be a boolean, got ${JSON.stringify(sub[key])}`,
+        );
+      }
+      resolved.teardown_after_merge[key] = sub[key];
+    }
+    if (resolved.teardown_after_merge.branches && !resolved.teardown_after_merge.worktrees) {
+      throw new PolicyError(
+        "[session_defaults].teardown_after_merge cannot set branches = true when worktrees = false (a branch checked out in a retained worktree cannot be deleted)",
+      );
+    }
+  }
+  return resolved;
+}
+
 /**
  * Resolve the documented fallback used only when .devflow.toml is absent
  * (AGENTS.md: "use the reader's built-in fallback only when the policy file
@@ -327,6 +634,7 @@ export function resolveAbsentPolicy({
       human_gates: [],
       chosen_by: requestedStrategy === undefined ? null : (strategySource ?? "operator"),
     },
+    session_defaults: defaultSessionDefaults(),
     // Empty role/stage preferences are intentional when no policy exists;
     // crossValidate uses this marker to distinguish them from a malformed v2
     // policy that silently omitted all executable actors.
@@ -644,6 +952,12 @@ function resolveRounds(doc, profile, levelName) {
   // including at 0, where cloud review is off and there is no cycle of either
   // kind to run.
   rounds.integration_exempt = rounds.integration;
+  if (Object.hasOwn(table, "full_gate_runs")) {
+    requireBoundedPositiveInt(table.full_gate_runs, FULL_GATE_RUNS_MIN, FULL_GATE_RUNS_MAX, "full_gate_runs", `[rounds.${policyName}]`);
+    rounds.full_gate_runs = table.full_gate_runs;
+  } else {
+    rounds.full_gate_runs = null;
+  }
   return rounds;
 }
 
@@ -733,6 +1047,18 @@ function resolveGates(doc, { allowMissing = false, fallback = null, overrides = 
     throw new PolicyError(`${overrides && Object.hasOwn(overrides, "docs_only_paths") ? "run-profile gates" : "[gates]"}.docs_only_paths must be a non-empty array of strings`);
   }
   resolved.docs_only_paths = docsOnly;
+  if (Object.hasOwn(gates, "max_concurrent_full_gates")) {
+    requireBoundedPositiveInt(
+      gates.max_concurrent_full_gates,
+      MAX_CONCURRENT_FULL_GATES_MIN,
+      MAX_CONCURRENT_FULL_GATES_MAX,
+      "max_concurrent_full_gates",
+      "[gates]",
+    );
+    resolved.max_concurrent_full_gates = gates.max_concurrent_full_gates;
+  } else {
+    resolved.max_concurrent_full_gates = null;
+  }
   return resolved;
 }
 
@@ -1041,14 +1367,19 @@ function resolveConvergence(doc, levelName) {
 // authored [role.*].profile_tier from ever lifting the floor at load.
 const REPLAY_AUTHORED_TIERS = Symbol("replay-authored-tiers");
 
-function resolveRoles(doc, profile, levelName, tierOrder, { replay = false } = {}) {
+function resolveRoles(doc, profile, levelName, tierOrder, { replay = false, warnings = [] } = {}) {
   const result = {};
   const floorTier = {};
   for (const role of ROLES) {
     const profileKey = `${role}_tier`;
     const roleTable = doc.role?.[role] || {};
     const fromProfile = profile[profileKey];
-    const tier = fromProfile !== undefined ? fromProfile : roleTable.tier;
+    let tier = fromProfile !== undefined ? fromProfile : roleTable.tier;
+    if (Array.isArray(tierOrder) && canonicalTier(tier, tierOrder) !== tier) {
+      const where = fromProfile !== undefined ? `[rigor.${levelName}].${profileKey}` : `[role.${role}].tier`;
+      warnings.push(tierWarning("tier-alias", `role.${role}`, tierAliasMessage(tier, tierOrder, where)));
+      tier = canonicalTier(tier, tierOrder);
+    }
     if (typeof tier !== "string") {
       throw new PolicyError(
         `role "${role}" has no resolvable tier: [rigor.${levelName}].${profileKey} and [role.${role}].tier are both absent`,
@@ -1309,6 +1640,40 @@ function resolveStages(doc) {
   return result;
 }
 
+// The finder settings a v2 policy can author (harmon-devkit#942): the selected
+// rigor level's optional `effort`, and a `[finder.<slug>]` block per finder
+// that overrides its model and/or effort. The stage arrays stay plain slugs —
+// every consumer (the exit engine, run records, Foreman, harmon-init's
+// conformance corpus) reads `finders` as strings — so the override lives
+// beside them, keyed by the registry slug, and applies wherever that finder
+// is listed (primary or fallback). Registry facts (does the finder exist, is
+// the model in its family) are checked by resolveFinderModels, which needs
+// the registry; this is the shape check every resolution performs.
+function resolveFinderPolicy(doc, profile, levelName) {
+  const rigorEffort = profile.effort;
+  if (rigorEffort !== undefined && !FINDER_EFFORTS.includes(rigorEffort)) {
+    throw new PolicyError(`[rigor.${levelName}].effort must be one of [${FINDER_EFFORTS.join(", ")}], got ${JSON.stringify(rigorEffort)}`);
+  }
+  const overrides = {};
+  if (doc.finder !== undefined) {
+    if (!isPlainTable(doc.finder)) throw new PolicyError("[finder] must be a table of [finder.<slug>] tables");
+    for (const [slug, table] of Object.entries(doc.finder)) {
+      const label = `[finder.${slug}]`;
+      if (!FINDER_SLUG_RE.test(slug)) throw new PolicyError(`${label} must be keyed by a registry finder slug`);
+      requireClosedStageTable(table, FINDER_SETTING_KEYS, label);
+      if (Object.keys(table).length === 0) throw new PolicyError(`${label} must set model, effort, or both`);
+      if (table.model !== undefined && (typeof table.model !== "string" || !MODEL_SLUG_RE.test(table.model))) {
+        throw new PolicyError(`${label}.model must be a registry model slug of the finder's family, got ${JSON.stringify(table.model)}`);
+      }
+      if (table.effort !== undefined && !FINDER_EFFORTS.includes(table.effort)) {
+        throw new PolicyError(`${label}.effort must be one of [${FINDER_EFFORTS.join(", ")}], got ${JSON.stringify(table.effort)}`);
+      }
+      overrides[slug] = { ...table };
+    }
+  }
+  return { rigor_effort: rigorEffort ?? null, overrides };
+}
+
 // The diagnostic shape is harmon-init's requireClosedTable, which the shared
 // conformance runner classifies as `unsupported_key`.
 function requireClosedStageTable(table, allowedKeys, errorPath) {
@@ -1414,7 +1779,7 @@ function hasExecutableTuple({
     const family = familyBySlug.get(familySlug);
     if (!family) return false;
     if (Array.isArray(family.models)) {
-      if (!family.models.some((model) => model.tier === tier)) return false;
+      if (!family.models.some((model) => sameTier(model.tier, tier))) return false;
     } else if (requireModel) {
       return false;
     }
@@ -1781,7 +2146,7 @@ export function crossValidate(
       if (r.families.length > 0) {
         const tierAwareFamilies = r.families.filter((famSlug) => Array.isArray(familyBySlug.get(famSlug)?.models));
         if (tierAwareFamilies.length > 0) {
-          const achievable = tierAwareFamilies.some((famSlug) => familyBySlug.get(famSlug).models.some((m) => m.tier === authoredTier));
+          const achievable = tierAwareFamilies.some((famSlug) => familyBySlug.get(famSlug).models.some((m) => sameTier(m.tier, authoredTier)));
           if (!achievable) {
             errors.push(`[role.${role}] tier "${authoredTier}" is not achievable by any model in its declared families (${r.families.join(", ")})`);
           }
@@ -1931,7 +2296,7 @@ export const V3_SOURCES = Object.freeze(["operator", "profile", "label", "derive
 const V3_TOP_LEVEL_KEYS = new Set([
   "schema_version", "default_rigor", "default_strategy", "rigor_order", "tier_order", "orchestration", "batch",
   "profile", "rigor", "rounds", "breadth", "tiers", "review_guidelines", "spend", "tier", "gates", "convergence",
-  "role", "stage", "strategy", "findings",
+  "role", "stage", "strategy", "findings", "session_defaults",
 ]);
 const V3_ORCHESTRATION_KEYS = ["tier", "lanes", "max_lanes", "max_in_flight", "max_filling_batches"];
 const V3_ORCHESTRATION_REQUIRED = ["tier", "lanes", "max_lanes", "max_in_flight"];
@@ -2401,9 +2766,7 @@ export function resolveV3(doc, opts = {}) {
     throw new PolicyError("--run selects a v2 [run.*] profile; a schema v3 policy names its profiles [profile.*] — select one with --profile");
   }
   const tierOrder = doc.tier_order;
-  if (!Array.isArray(tierOrder) || tierOrder.length !== BUILTIN_TIER_ORDER.length || tierOrder.some((v, i) => v !== BUILTIN_TIER_ORDER[i])) {
-    throw new PolicyError(`policy's tier_order must be exactly [${BUILTIN_TIER_ORDER.join(", ")}] (weakest to strongest)`);
-  }
+  requireAcceptedTierOrder(tierOrder);
 
   // ── orchestration scope ─────────────────────────────────────────────────
   const orch = doc.orchestration;
@@ -2427,12 +2790,23 @@ export function resolveV3(doc, opts = {}) {
     }
   }
   const orchestration = { profile: profile === null ? v3Entry(null, "default") : v3Entry(opts.profile, "operator") };
+  // The other bottom-rung spelling in an [orchestration] or [profile.*] tier
+  // resolves as the declared one, with a warning (BUILTIN_TIER_ORDER).
+  const tierAliasWarnings = [];
+  const orchestrationValue = (key, value, errorPath) => {
+    if (key === "tier" && canonicalTier(value, tierOrder) !== value) {
+      tierAliasWarnings.push(tierWarning("tier-alias", `${errorPath}.tier`, tierAliasMessage(value, tierOrder, `${errorPath}.tier`)));
+      return canonicalTier(value, tierOrder);
+    }
+    return value;
+  };
   for (const key of V3_ORCHESTRATION_KEYS) {
-    let entry = Object.hasOwn(orch, key) ? v3Entry(orch[key], "default") : v3Entry(1, "default");
+    let entry = Object.hasOwn(orch, key) ? v3Entry(orchestrationValue(key, orch[key], "[orchestration]"), "default") : v3Entry(1, "default");
     checkOrchestrationValue(key, entry.value, "[orchestration]", tierOrder);
     if (profile !== null && Object.hasOwn(profile, key)) {
-      checkOrchestrationValue(key, profile[key], `[profile.${opts.profile}]`, tierOrder);
-      entry = v3Entry(profile[key], "profile");
+      const value = orchestrationValue(key, profile[key], `[profile.${opts.profile}]`);
+      checkOrchestrationValue(key, value, `[profile.${opts.profile}]`, tierOrder);
+      entry = v3Entry(value, "profile");
     }
     orchestration[key] = entry;
   }
@@ -2449,7 +2823,7 @@ export function resolveV3(doc, opts = {}) {
   }
 
   // ── run scope ───────────────────────────────────────────────────────────
-  const warnings = [];
+  const warnings = [...tierAliasWarnings];
   const select = (axis, fallback) => {
     const value = opts[axis];
     const source = opts[`${axis}Source`];
@@ -2497,10 +2871,54 @@ export function resolveV3(doc, opts = {}) {
   if (typeof roundsName !== "string") throw new PolicyError(`[rigor.${level}] has no "rounds" pointer`);
   const roundsTable = doc.rounds?.[roundsName];
   if (!isPlainTable(roundsTable)) throw new PolicyError(`[rounds.${roundsName}] is missing (pointed to by [rigor.${level}])`);
-  checkV3Keys(roundsTable, new Set(V3_ROUND_KEYS), "rounds", `[rounds.${roundsName}]`);
+  checkV3Keys(roundsTable, new Set([...V3_ROUND_KEYS, "full_gate_runs"]), "rounds", `[rounds.${roundsName}]`);
   for (const key of V3_ROUND_KEYS) {
     if (!Object.hasOwn(roundsTable, key)) throw new PolicyError(`[rounds.${roundsName}] is missing numeric "${key}"`);
     requireNonNegativeInt(roundsTable[key], key, `[rounds.${roundsName}]`);
+  }
+  let v3FullGateRunsBaseline = null;
+  let v3FullGateRunsSource = "default";
+  if (Object.hasOwn(roundsTable, "full_gate_runs")) {
+    requireBoundedPositiveInt(roundsTable.full_gate_runs, FULL_GATE_RUNS_MIN, FULL_GATE_RUNS_MAX, "full_gate_runs", `[rounds.${roundsName}]`);
+    v3FullGateRunsBaseline = roundsTable.full_gate_runs;
+    v3FullGateRunsSource = "derived";
+  }
+  let v3FullGateRunsEntry = v3Entry(v3FullGateRunsBaseline, v3FullGateRunsSource);
+  if (opts.fullGateRuns !== undefined) {
+    requireBoundedPositiveInt(opts.fullGateRuns, FULL_GATE_RUNS_MIN, FULL_GATE_RUNS_MAX, "full_gate_runs", "operator override");
+    v3FullGateRunsEntry = v3Entry(
+      opts.fullGateRuns,
+      "operator",
+      opts.fullGateRuns !== v3FullGateRunsBaseline ? { value: v3FullGateRunsBaseline, source: v3FullGateRunsSource } : undefined,
+    );
+  }
+  let v3MaxConcurrentBaseline = null;
+  let v3MaxConcurrentSource = "default";
+  if (isPlainTable(doc.gates) && Object.hasOwn(doc.gates, "max_concurrent_full_gates")) {
+    requireBoundedPositiveInt(
+      doc.gates.max_concurrent_full_gates,
+      MAX_CONCURRENT_FULL_GATES_MIN,
+      MAX_CONCURRENT_FULL_GATES_MAX,
+      "max_concurrent_full_gates",
+      "[gates]",
+    );
+    v3MaxConcurrentBaseline = doc.gates.max_concurrent_full_gates;
+    v3MaxConcurrentSource = "default";
+  }
+  let v3MaxConcurrentEntry = v3Entry(v3MaxConcurrentBaseline, v3MaxConcurrentSource);
+  if (opts.maxConcurrentFullGates !== undefined) {
+    requireBoundedPositiveInt(
+      opts.maxConcurrentFullGates,
+      MAX_CONCURRENT_FULL_GATES_MIN,
+      MAX_CONCURRENT_FULL_GATES_MAX,
+      "max_concurrent_full_gates",
+      "operator override",
+    );
+    v3MaxConcurrentEntry = v3Entry(
+      opts.maxConcurrentFullGates,
+      "operator",
+      opts.maxConcurrentFullGates !== v3MaxConcurrentBaseline ? { value: v3MaxConcurrentBaseline, source: v3MaxConcurrentSource } : undefined,
+    );
   }
   // The same forensic floor v2 enforces (resolveRounds).
   const reviewedStageOn = roundsTable.challenge > 0 || roundsTable.review > 0 || roundsTable.integration > 0;
@@ -2553,16 +2971,22 @@ export function resolveV3(doc, opts = {}) {
     indeterminate.push(`indeterminate: tier inputs (${tierInputs.join(", ")}) are not applied to a schema v3 policy until harmon-devkit#2263`);
   }
   const rigorDerived = (key) => [key, v3Entry(rigorTable[key], "derived")];
+  const sessionDefaults = resolveSessionDefaults(doc);
   return {
     policy_schema_version: V3_POLICY_SCHEMA_VERSION,
     source: "operating",
     cross_validation: validation,
     ...(governingInputs.size ? { governing_inputs: [...governingInputs] } : {}),
-    orchestration,
+    orchestration: { ...orchestration, max_concurrent_full_gates: v3MaxConcurrentEntry },
+    session_defaults: v3TableEntries(sessionDefaults, "default"),
     run: {
       rigor,
       strategy,
-      rounds: { table: v3Entry(roundsName, "derived"), ...v3TableEntries(Object.fromEntries(V3_ROUND_KEYS.map((key) => [key, roundsTable[key]])), "derived") },
+      rounds: {
+        table: v3Entry(roundsName, "derived"),
+        ...v3TableEntries(Object.fromEntries(V3_ROUND_KEYS.map((key) => [key, roundsTable[key]])), "derived"),
+        full_gate_runs: v3FullGateRunsEntry,
+      },
       breadth,
       gates: { table: gatesPick, ...v3TableEntries(gatesTable, gatesPick.source) },
       roles: Object.fromEntries(V3_RIGOR_REPORTED_KEYS.filter((key) => Object.hasOwn(rigorTable, key)).map(rigorDerived)),
@@ -2642,12 +3066,12 @@ function resolveV2Core(doc, opts = {}) {
   // not merely be nonempty. Shepherd-stage cloud finding, confirmed: a
   // reversed list, or one containing only `local`, resolved with no
   // cross-validation error, letting strongest-wins conflicts and one-rung
-  // escalation silently select weaker tiers or lose required rungs.
-  if (tierOrder.length !== BUILTIN_TIER_ORDER.length || tierOrder.some((v, i) => v !== BUILTIN_TIER_ORDER[i])) {
-    throw new PolicyError(`policy's tier_order must be exactly [${BUILTIN_TIER_ORDER.join(", ")}] (weakest to strongest), got [${tierOrder.join(", ")}]`);
-  }
+  // escalation silently select weaker tiers or lose required rungs. The one
+  // permitted variation is the bottom rung's spelling (BUILTIN_TIER_ORDER's
+  // comment): the previous ladder, `local` at the bottom, is still accepted.
+  requireAcceptedTierOrder(tierOrder);
   const replay = opts[REPLAY_AUTHORED_TIERS] === true;
-  const roles = resolveRoles(doc, profile, level, tierOrder, { replay });
+  const roles = resolveRoles(doc, profile, level, tierOrder, { replay, warnings: runWarnings });
   const stages = resolveStages(doc);
   const strategy = resolveStrategy(doc, requestedStrategy);
 
@@ -2666,7 +3090,9 @@ function resolveV2Core(doc, opts = {}) {
   // authored breadth pointer above; validate that pointer too, so the
   // override cannot mask a broken one (harmon-devkit#734).
   if (requestedBreadth !== undefined) resolveBreadth(doc, profile, level);
-  const tierMatrix = resolveTierMatrix(doc, tierOrder);
+  const tierMatrix = resolveTierMatrix(doc, tierOrder, runWarnings);
+  const sessionDefaults = resolveSessionDefaults(doc);
+  const finderPolicy = resolveFinderPolicy(doc, profile, level);
   return {
     source: "operating",
     rigor: { level, order, tier_escalation: profile.tier_escalation === true, chosen_by: chosenBy("rigor") },
@@ -2680,6 +3106,8 @@ function resolveV2Core(doc, opts = {}) {
     roles,
     stages,
     strategy: strategy === null ? null : { ...strategy, chosen_by: chosenBy("strategy") },
+    session_defaults: sessionDefaults,
+    finder_policy: finderPolicy,
     ...(runWarnings.length > 0 ? { warnings: runWarnings } : {}),
     ...(selectedRun ? {
       run: {
@@ -2722,7 +3150,7 @@ function requireExactTable(table, keys, errorPath) {
 // tier_order rung — whether or not this invocation classifies an issue, so a
 // malformed matrix fails at authoring time, not on the first issue that hits
 // the bad cell. Ported from harmon-init 81bbe787 (harmon-devkit#1248).
-function resolveTierMatrix(doc, tierOrder) {
+function resolveTierMatrix(doc, tierOrder, warnings = []) {
   if (!Object.hasOwn(doc, "tier")) return null;
   requireExactTable(doc.tier, ["matrix"], "[tier]");
   const matrix = doc.tier.matrix;
@@ -2733,7 +3161,11 @@ function resolveTierMatrix(doc, tierOrder) {
     requireExactTable(matrix[complexity], RISK_SCALE, errorPath);
     result[complexity] = {};
     for (const risk of RISK_SCALE) {
-      const cell = matrix[complexity][risk];
+      let cell = matrix[complexity][risk];
+      if (canonicalTier(cell, tierOrder) !== cell) {
+        warnings.push(tierWarning("tier-alias", `tier.matrix.${complexity}.${risk}`, tierAliasMessage(cell, tierOrder, `${errorPath}.${risk}`)));
+        cell = canonicalTier(cell, tierOrder);
+      }
       if (cell === RETIRED_TIER) {
         throw new PolicyError(
           `${errorPath}.${risk} is "${RETIRED_TIER}", which is retired (ADR 2026-09-30 D8); every cell must be one of [${tierOrder.join(", ")}]`,
@@ -2797,6 +3229,7 @@ function decodeLegacyRounds(doc, levelName) {
     remediation: BUILTIN_REMEDIATION_FALLBACK(level.shepherd),
     min_rounds: level.min_rounds,
     wall_clock_min: BUILTIN_WALL_CLOCK_MIN_FALLBACK,
+    full_gate_runs: null,
     // Decoder-only marker (see decodeHistoricalPolicy's own comment): legacy
     // had ONE undifferentiated "shepherd" cap, never two independent ones,
     // so integration and remediation here are not separate budgets that
@@ -2840,6 +3273,7 @@ function decodeV1Rounds(doc, levelName) {
     remediation: BUILTIN_REMEDIATION_FALLBACK(table.shepherd),
     min_rounds: table.min_rounds,
     wall_clock_min: BUILTIN_WALL_CLOCK_MIN_FALLBACK,
+    full_gate_runs: null,
     // Decoder-only marker — see decodeLegacyRounds's comment; v1's
     // [review.<policy>] carried the identical single undifferentiated
     // "shepherd" cap legacy did.
@@ -2899,6 +3333,7 @@ export function decodeHistoricalPolicy(doc, detection, {
     roles: builtinRolesDefault(),
     stages: builtinStagesDefault(),
     strategy: { ...BUILTIN_STRATEGY_DEFAULT, chosen_by: null },
+    session_defaults: defaultSessionDefaults(),
     decodedFrom: detection.shape,
   };
 }
@@ -2951,6 +3386,12 @@ function normalizeTierMap(input, source, ladder, warnings) {
     if (!TIER_INPUT_ROLES.has(role)) {
       throw new PolicyError(`${source} tier input names unknown role ${JSON.stringify(role)}; roles are ${ROLES.join(", ")}`);
     }
+    if (canonicalTier(tier, ladder) !== tier) {
+      const where = source === "operator" ? `the operator tier instruction for ${role}` : `a tier:${role}:${tier} label`;
+      warnings.push(tierWarning("tier-alias", `tier:${role}`, tierAliasMessage(tier, ladder, where)));
+      result[role] = canonicalTier(tier, ladder);
+      continue;
+    }
     if (tier === RETIRED_TIER) {
       if (source === "operator") {
         throw new PolicyError(
@@ -2984,7 +3425,11 @@ function resolvePinInput(input, ladder, warnings) {
       throw new PolicyError(`pinnedTier.${key} must be a boolean`);
     }
   }
-  const { tier } = input;
+  let { tier } = input;
+  if (canonicalTier(tier, ladder) !== tier) {
+    warnings.push(tierWarning("tier-alias", "pin", tierAliasMessage(tier, ladder, "the pinned Tier")));
+    tier = canonicalTier(tier, ladder);
+  }
   if (tier === RETIRED_TIER) {
     warnings.push(
       tierWarning("tier-retired", "pin", `the pinned value "${RETIRED_TIER}" is retired (ADR 2026-09-30 D8); the issue resolves as unpinned`),
@@ -3016,7 +3461,7 @@ function resolvePinInput(input, ladder, warnings) {
 // Complexity every time, so a partial write that updated an input but not
 // the stored Tier can never be read as current. The stored Tier is a cache
 // to compare against, never an input — not even when the inputs are absent.
-function resolveIssueTierInput(input, matrix, pin, warnings) {
+function resolveIssueTierInput(input, matrix, pin, warnings, ladder) {
   // The pin suppresses cache warnings; applyTierInputs records its cache
   // state after the classification status has been decided.
   const pinned = pin.status === "honored";
@@ -3034,6 +3479,10 @@ function resolveIssueTierInput(input, matrix, pin, warnings) {
   const risk = input.risk ?? null;
   const complexity = input.complexity ?? null;
   let storedTier = input.tier ?? null;
+  if (storedTier !== null && canonicalTier(storedTier, ladder) !== storedTier) {
+    warnings.push(tierWarning("tier-alias", "issue.tier", tierAliasMessage(storedTier, ladder, `the stored Tier (a tier:${storedTier} label)`)));
+    storedTier = canonicalTier(storedTier, ladder);
+  }
   // A leftover tier:adaptive label is a stored-Tier value that no longer
   // names a rung (ADR 2026-09-30 D8): it resolves as if absent.
   if (storedTier === RETIRED_TIER) {
@@ -3106,7 +3555,7 @@ function applyTierInputs(resolved, opts = {}) {
   const operator = normalizeTierMap(tierOverrides, "operator", ladder, warnings);
   const labels = normalizeTierMap(tierLabels, "label", ladder, warnings);
   const pin = resolvePinInput(pinnedTier, ladder, warnings);
-  let issue = resolveIssueTierInput(issueTier, matrix, pin, warnings);
+  let issue = resolveIssueTierInput(issueTier, matrix, pin, warnings, ladder);
   // No .devflow.toml at all: the built-in fallback keeps tiers inert
   // (ADR 2026-08-16 D5), so a classified issue is recorded, never applied —
   // and never indeterminate, which would stop a policy-less repository from
@@ -3193,9 +3642,32 @@ function applyTierInputs(resolved, opts = {}) {
  * Report an input-driven role tier that none of the role's declared families
  * has a model for. Advisory, not a cross-validation error: the AUTHORED
  * profile is still validated hard by crossValidate; an issue whose derived
- * tier (say `local`) this repository cannot serve is a dispatch-time fact,
+ * tier (say `micro`) this repository cannot serve is a dispatch-time fact,
  * escalated on failure where tier_escalation allows or stopped with a report.
  */
+// A registry model whose `tier` is the other bottom-rung spelling serves the
+// declared bottom rung (sameTier, in every capability check above); this
+// names each one so the rename stays visible (BUILTIN_TIER_ORDER). Only a
+// policy that DECLARES a tier_order names a spelling: the absent-policy
+// fallback and a historical decode declare none, so neither warns.
+export function registryTierAliasWarnings(resolved, registryDoc) {
+  if (!registryDoc || registryShapeErrors(registryDoc).length > 0) return [];
+  if (resolved?.decodedFrom !== undefined) return [];
+  const ladder = resolved?.tier_order;
+  const alias = tierAliasOf(ladder);
+  if (alias === null) return [];
+  const warnings = [];
+  for (const family of registryDoc.families || []) {
+    if (!Array.isArray(family.models)) continue;
+    for (const model of family.models) {
+      if (model.tier !== alias) continue;
+      const name = `${formatFinderField(family.slug)}/${formatFinderField(model.slug ?? model.id ?? "?")}`;
+      warnings.push(tierWarning("tier-alias", `registry.${name}`, tierAliasMessage(alias, ladder, `registry model ${name}`)));
+    }
+  }
+  return warnings;
+}
+
 export function tierAchievabilityWarnings(resolved, registryDoc) {
   // A malformed registry is already indeterminate in crossValidate.
   if (!registryDoc || registryShapeErrors(registryDoc).length > 0) return [];
@@ -3275,12 +3747,53 @@ export function tierAchievabilityWarnings(resolved, registryDoc) {
  *   - mergeBasePolicyAbsent: explicit absent merge-base policy; validate
  *     the candidate independently, then govern with the built-in fallback.
  */
+function applyGateBudgetOverrides(resolved, opts = {}) {
+  const disclosures = Array.isArray(resolved.disclosures) ? [...resolved.disclosures] : [];
+  let rounds = resolved.rounds;
+  let gates = resolved.gates;
+  if (opts.fullGateRuns !== undefined) {
+    requireBoundedPositiveInt(opts.fullGateRuns, FULL_GATE_RUNS_MIN, FULL_GATE_RUNS_MAX, "full_gate_runs", "operator override");
+    const baseline = rounds.full_gate_runs ?? null;
+    rounds = { ...rounds, full_gate_runs: opts.fullGateRuns };
+    if (opts.fullGateRuns !== baseline) {
+      disclosures.push({
+        code: "gate-budget-override",
+        setting: "full_gate_runs",
+        value: String(opts.fullGateRuns),
+        baseline: baseline === null ? "unbounded" : String(baseline),
+        source: "operator",
+      });
+    }
+  }
+  if (opts.maxConcurrentFullGates !== undefined) {
+    requireBoundedPositiveInt(
+      opts.maxConcurrentFullGates,
+      MAX_CONCURRENT_FULL_GATES_MIN,
+      MAX_CONCURRENT_FULL_GATES_MAX,
+      "max_concurrent_full_gates",
+      "operator override",
+    );
+    const baseline = gates.max_concurrent_full_gates ?? null;
+    gates = { ...gates, max_concurrent_full_gates: opts.maxConcurrentFullGates };
+    if (opts.maxConcurrentFullGates !== baseline) {
+      disclosures.push({
+        code: "gate-budget-override",
+        setting: "max_concurrent_full_gates",
+        value: String(opts.maxConcurrentFullGates),
+        baseline: baseline === null ? "unbounded" : String(baseline),
+        source: "operator",
+      });
+    }
+  }
+  return { ...resolved, rounds, gates, disclosures };
+}
+
 export function resolvePolicy(doc, opts = {}) {
   const governing = resolveGoverningPolicy(doc, opts);
   // A v3 resolution is its own two-scope shape (resolveV3); the v2 tier and
   // finder steps below do not apply to it.
   if (governing.policy_schema_version === V3_POLICY_SCHEMA_VERSION) return governing;
-  const resolved = applyTierInputs(governing, opts);
+  const resolved = applyGateBudgetOverrides(applyTierInputs(governing, opts), opts);
   if (resolved.stages.integration.finder !== undefined) resolved.finder_repository = structuredClone(resolved.stages.integration.finder);
   return applyFinderOverrides(resolved, opts.finderOverrides, opts.runId);
 }
@@ -3307,14 +3820,40 @@ export function validateResolvedPolicy(policy) {
   }
   const profile = { rounds: rounds.policy, breadth: breadth.policy, tier_escalation: rigor.tier_escalation };
   if (spend.policy !== null) profile.spend = spend.policy;
+  // Projections from readers before harmon-devkit#942 carry no finder_policy;
+  // a present one is replayed like every other retained execution field.
+  const hasFinderPolicy = Object.hasOwn(policy, "finder_policy");
+  if (hasFinderPolicy) {
+    const fp = policy.finder_policy;
+    if (!isPlainTable(fp) || !isPlainTable(fp.overrides) || !Object.hasOwn(fp, "rigor_effort")) {
+      throw new PolicyError("resolved policy finder_policy must carry rigor_effort and overrides");
+    }
+    if (fp.rigor_effort !== null) profile.effort = fp.rigor_effort;
+  }
+  const hasSessionDefaults = Object.hasOwn(policy, "session_defaults");
+  const hasRetiredSessionDefaults =
+    hasSessionDefaults &&
+    isPlainTable(policy.session_defaults) &&
+    Object.keys(policy.session_defaults).some((key) => RETIRED_RESOLVED_SESSION_DEFAULT_KEYS.has(key));
+  const normalizedSessionDefaults = hasRetiredSessionDefaults
+    ? Object.fromEntries(
+        Object.entries(policy.session_defaults).filter(
+          ([key]) => !RETIRED_RESOLVED_SESSION_DEFAULT_KEYS.has(key),
+        ),
+      )
+    : policy.session_defaults;
+  const replayRounds = { ...rounds };
+  if (replayRounds.full_gate_runs === null) delete replayRounds.full_gate_runs;
+  const replayGates = { ...policy.gates };
+  if (replayGates.max_concurrent_full_gates === null) delete replayGates.max_concurrent_full_gates;
   const doc = {
     rigor_order: CANONICAL_RIGOR_ORDER,
     default_rigor: rigor.level,
     rigor: { [rigor.level]: profile },
-    rounds: { [rounds.policy]: rounds },
+    rounds: { [rounds.policy]: replayRounds },
     breadth: { [breadth.policy]: breadth },
     spend: { [spend.policy]: Object.fromEntries(Object.entries(spend).filter(([, value]) => value !== null)) },
-    gates: policy.gates,
+    gates: replayGates,
     tier_order: policy.tier_order,
     role: policy.roles,
     stage: Object.fromEntries(Object.entries(policy.stages).map(([name, table]) => {
@@ -3326,6 +3865,9 @@ export function validateResolvedPolicy(policy) {
       [name, { [convergence[name]?.kind]: convergence[name]?.list }])),
     default_strategy: strategy.name,
     strategy: { [strategy.name]: strategy },
+    ...(hasSessionDefaults ? { session_defaults: normalizedSessionDefaults } : {}),
+    ...(hasFinderPolicy && Object.keys(policy.finder_policy.overrides).length > 0
+      ? { finder: policy.finder_policy.overrides } : {}),
     ...(policy.tier_matrix == null ? {} : { tier: { matrix: policy.tier_matrix } }),
     ...(policy.run ? {
       run: {
@@ -3386,12 +3928,36 @@ export function validateResolvedPolicy(policy) {
       throw new PolicyError(`resolved policy gates.${key} is incomplete or noncanonical`);
     }
   }
+  if (Object.hasOwn(policy.rounds, "full_gate_runs") && !isDeepStrictEqual(policy.rounds.full_gate_runs, checked.rounds.full_gate_runs)) {
+    throw new PolicyError("resolved policy rounds.full_gate_runs is incomplete or noncanonical");
+  }
+  if (Object.hasOwn(policy.gates, "max_concurrent_full_gates") && !isDeepStrictEqual(policy.gates.max_concurrent_full_gates, checked.gates.max_concurrent_full_gates)) {
+    throw new PolicyError("resolved policy gates.max_concurrent_full_gates is incomplete or noncanonical");
+  }
+  if (Array.isArray(policy.disclosures)) {
+    for (const d of policy.disclosures) {
+      if (d?.code !== "gate-budget-override") continue;
+      if (d.setting !== "full_gate_runs" && d.setting !== "max_concurrent_full_gates") {
+        throw new PolicyError(`resolved policy disclosures gate-budget-override has unsupported setting ${JSON.stringify(d.setting)}`);
+      }
+      const actual = d.setting === "full_gate_runs" ? policy.rounds.full_gate_runs : policy.gates.max_concurrent_full_gates;
+      if (d.source !== "operator" || typeof d.baseline !== "string" || d.baseline.trim() === "" || d.value !== String(actual)) {
+        throw new PolicyError(`resolved policy disclosures gate-budget-override for ${d.setting} is inconsistent with resolved policy`);
+      }
+    }
+  }
   for (const role of ROLES) for (const key of ["tier", "families", "harnesses"]) {
     if (!isDeepStrictEqual(policy.roles[role]?.[key], checked.roles[role][key])) {
       throw new PolicyError(`resolved policy roles.${role}.${key} is incomplete or noncanonical`);
     }
   }
-  return policy;
+  if (hasSessionDefaults && !isDeepStrictEqual(normalizedSessionDefaults, checked.session_defaults)) {
+    throw new PolicyError("resolved policy session_defaults is incomplete or noncanonical");
+  }
+  if (hasFinderPolicy && !isDeepStrictEqual(policy.finder_policy, checked.finder_policy)) {
+    throw new PolicyError("resolved policy finder_policy is incomplete or noncanonical");
+  }
+  return hasRetiredSessionDefaults ? { ...policy, session_defaults: normalizedSessionDefaults } : policy;
 }
 
 function resolveGoverningPolicy(doc, opts) {
@@ -3568,6 +4134,9 @@ export function policyCatalog(doc) {
     default_rigor: typeof doc.default_rigor === "string" ? doc.default_rigor : null,
     default_strategy: typeof doc.default_strategy === "string" ? doc.default_strategy : null,
     rigor_order: order.length > 0 ? order : null,
+    // One of the two accepted ladders, as declared (it names the bottom
+    // rung's spelling), or null when the policy declares neither.
+    tier_order: isAcceptedTierOrder(doc.tier_order) ? [...doc.tier_order] : null,
   };
 }
 
@@ -3716,7 +4285,7 @@ const V3_OPTIONS = ["profile", "lanes", "max-in-flight"];
 const V3_RIGOR_OPTIONS = ["orchestration-rigor", "risk-at-start", "risk-at-start-actor", "risk-at-start-trusted", "risk-accepted", "risk-decrease-confirmed"];
 const COMMAND_OPTIONS = {
   detect: new Set(["policy", "json"]),
-  resolve: new Set([...LEGACY_OPTIONS, "breadth", "run", "run-id", "finder-overrides", "finder-evidence", "json", "merge-base-policy-absent", ...TIER_VALUE_OPTIONS, ...TIER_BOOLEAN_OPTIONS, ...V3_OPTIONS, ...V3_RIGOR_OPTIONS]),
+  resolve: new Set([...LEGACY_OPTIONS, "breadth", "run", "run-id", "finder-overrides", "finder-evidence", "json", "merge-base-policy-absent", ...GATE_BUDGET_OPTIONS, ...TIER_VALUE_OPTIONS, ...TIER_BOOLEAN_OPTIONS, ...V3_OPTIONS, ...V3_RIGOR_OPTIONS]),
 };
 
 function parseArgs(argv, allowed) {
@@ -3798,9 +4367,16 @@ function parseTierMapOption(value, option) {
     }
     result[role] = tier;
   }
-  return option === "tier-overrides"
-    ? normalizeTierMap(result, "operator", BUILTIN_TIER_ORDER, [])
-    : result;
+  // Before the governing policy is known, either bottom-rung spelling is a
+  // rung: the value is validated here but kept as given, and applyTierInputs
+  // maps it onto the governing policy's own ladder.
+  if (option === "tier-overrides") {
+    for (const [role, tier] of Object.entries(result)) {
+      const ladder = BOTTOM_TIER_SPELLINGS.includes(tier) && tier !== BUILTIN_TIER_ORDER[0] ? LEGACY_TIER_ORDER : BUILTIN_TIER_ORDER;
+      normalizeTierMap({ [role]: tier }, "operator", ladder, []);
+    }
+  }
+  return result;
 }
 
 function tierInputsFromArgs(args) {
@@ -3980,6 +4556,175 @@ export function validateSelectedFinders(
   return errors;
 }
 
+// The one model of a family at a tier: the only one there, or the one marked
+// `default: true` where the family has two at that rung. null when none or
+// when two compete with no default (the registry validator refuses that).
+// A family's model list as an array of objects. registryShapeErrors leaves a
+// family's `models` optional and tolerates a non-array there (no tier
+// evidence), so every finder-model lookup reads it through this one guard
+// rather than calling array methods on whatever the registry holds.
+function familyModels(family) {
+  return Array.isArray(family?.models) ? family.models.filter((model) => model !== null && typeof model === "object") : [];
+}
+
+function familyModelAtTier(family, tier) {
+  const at = familyModels(family).filter((model) => sameTier(model.tier, tier));
+  if (at.length === 1) return at[0];
+  const defaults = at.filter((model) => model.default === true);
+  return defaults.length === 1 ? defaults[0] : null;
+}
+
+// Per-finder model and effort for the confidence stages (harmon-devkit#942).
+// For every primary and fallback finder of challenge and review it resolves,
+// from the governing policy's finder_policy and the governing registry:
+//
+//   model   [finder.<slug>].model > the registry finder's own `model` >
+//           the family's model at the registry finder's `tier`, else at the
+//           role's resolved tier > none (the harness/script default)
+//   effort  [finder.<slug>].effort > the registry finder's own `effort` >
+//           [rigor.<level>].effort > none (the script default)
+//
+// An explicit CLI flag outranks all of it, and is applied (and disclosed) by
+// the runner, never here. Returns { finder_models, errors, warnings,
+// disclosures }: a model outside the finder's family is an error; a model
+// whose tier differs from the role's resolved tier is an off-profile choice,
+// disclosed exactly like an operator tier pin; an effort the finder's harness
+// cannot take is ignored with a disclosure, never an error.
+export function resolveFinderModels(resolved, registryDoc) {
+  const errors = [], warnings = [], disclosures = [];
+  const policy = resolved.finder_policy ?? { rigor_effort: null, overrides: {} };
+  const overrides = policy.overrides ?? {};
+  const finderBySlug = new Map((registryDoc.finders ?? []).map((f) => [f.slug, f]));
+  const familyBySlug = new Map((registryDoc.families ?? []).map((f) => [f.slug, f]));
+  const harnessBySlug = new Map((registryDoc.harnesses ?? []).map((h) => [h.slug, h]));
+  const listed = new Set();
+  for (const [slug] of Object.entries(overrides)) {
+    const finder = finderBySlug.get(slug);
+    if (!finder) errors.push(`[finder.${slug}] names no registered finder`);
+    else if (finder.kind === "pr" || finder.surface === "pr-cloud") {
+      errors.push(`[finder.${slug}] configures a PR-side finder; model and effort apply only to challenge and review finders`);
+    }
+  }
+  const finderModels = {};
+  for (const stage of CONFIDENCE_STAGES) {
+    const role = STAGE_ROLES[stage];
+    const roleTier = resolved.roles?.[role]?.tier ?? null;
+    const slots = [];
+    for (const [key, slot] of [["finders", "primary"], ["finder_fallbacks", "fallback"]]) {
+      for (const slug of resolved.stages?.[stage]?.[key] ?? []) {
+        if (!slots.some((entry) => entry[0] === slug)) slots.push([slug, slot]);
+      }
+    }
+    finderModels[stage] = [];
+    for (const [slug, slot] of slots) {
+      const finder = finderBySlug.get(slug);
+      // Unknown or wrong-kind finders are crossValidate's errors already.
+      if (!finder || finder.kind === "pr" || finder.surface === "pr-cloud") continue;
+      listed.add(slug);
+      const override = overrides[slug] ?? {};
+      const harnessSlug = typeof finder.harness === "string" ? finder.harness : null;
+      const harness = harnessSlug === null ? null : harnessBySlug.get(harnessSlug) ?? null;
+      const familySlug = typeof finder.family === "string" ? finder.family
+        : harness?.family_constraint?.kind === "fixed" ? harness.family_constraint.family : null;
+      const family = familySlug === null ? null : familyBySlug.get(familySlug) ?? null;
+      const pinned = (value, source, where) => {
+        if (family === null) {
+          errors.push(`${where} names model "${value}" for finder "${slug}", which declares no registry family to check it against`);
+          return null;
+        }
+        const model = familyModels(family).find((m) => m.slug === value);
+        if (!model) {
+          errors.push(`${where} names model "${value}", which is not a model of finder "${slug}"'s family "${familySlug}" ` +
+            `(models: ${familyModels(family).map((m) => m.slug).join(", ") || "none"})`);
+          return null;
+        }
+        return { model, source };
+      };
+      let chosen = null;
+      if (override.model !== undefined) chosen = pinned(override.model, "finder-override", `[finder.${slug}].model`);
+      else if (typeof finder.model === "string") chosen = pinned(finder.model, "registry", `registry finder "${slug}" model`);
+      let modelSource = chosen?.source ?? null;
+      let model = chosen?.model ?? null;
+      if (modelSource === null && override.model === undefined && typeof finder.model !== "string") {
+        const tier = typeof finder.tier === "string" ? finder.tier : roleTier;
+        if (family !== null && tier !== null) {
+          model = familyModelAtTier(family, tier);
+          modelSource = model === null ? "unresolved" : typeof finder.tier === "string" ? "registry-tier" : "role-tier";
+          if (model === null) {
+            warnings.push({ code: "finder-model-unresolved", stage, finder: slug,
+              message: `finder "${slug}" (${stage}): family "${familySlug}" has no single model at tier ${tier}; ${finder.kind === "agent" ? agentWithoutModel(modelSource) : "its runner keeps its default model"}` });
+          }
+        } else {
+          modelSource = "harness-default";
+        }
+      }
+      if (modelSource === null) modelSource = "unresolved"; // a pinned model was refused above
+      const cliIds = model !== null && model.cli_ids !== null && typeof model.cli_ids === "object" ? model.cli_ids : {};
+      const cliModel = model !== null && harnessSlug !== null && typeof cliIds[harnessSlug] === "string" ? cliIds[harnessSlug] : null;
+      let unselectableModel = null;
+      if (model !== null && harnessSlug !== null && cliModel === null) {
+        const message = `finder "${slug}" (${stage}): model "${model.slug}" has no ${harnessSlug} CLI id in the registry, so its runner cannot select it`;
+        if (modelSource === "finder-override" || modelSource === "registry") {
+          // An explicit pin the runner cannot honour stays fail-closed.
+          errors.push(message);
+        } else {
+          // A derived model the runner cannot select is not what runs: the
+          // projection says what actually does (the runner's default), and
+          // names the model it could not select, so no claim outruns the run.
+          warnings.push({ code: "finder-model-no-cli-id", stage, finder: slug, message: `${message}; ${finder.kind === "agent" ? agentWithoutModel("no-cli-id") : "it keeps its default model"}` });
+          unselectableModel = model.slug;
+          model = null;
+          modelSource = "no-cli-id";
+        }
+      }
+      if (model !== null && roleTier !== null && (modelSource === "finder-override" || modelSource === "registry" || modelSource === "registry-tier") &&
+          !sameTier(model.tier, roleTier)) {
+        disclosures.push({ code: "off-profile-finder-model", role, stage, finder: slug, model: model.slug,
+          tier: model.tier, role_tier: roleTier, source: modelSource });
+      }
+      let effort = null, effortSource = "unset";
+      if (override.effort !== undefined) [effort, effortSource] = [override.effort, "finder-override"];
+      else if (typeof finder.effort === "string") [effort, effortSource] = [finder.effort, "registry"];
+      else if (policy.rigor_effort !== null && policy.rigor_effort !== undefined) [effort, effortSource] = [policy.rigor_effort, "rigor"];
+      let effortIgnored = false;
+      if (effort !== null && !(Array.isArray(harness?.efforts) && harness.efforts.includes(effort))) {
+        effortIgnored = true;
+        disclosures.push({ code: "finder-effort-ignored", role, stage, finder: slug, effort, source: effortSource,
+          reason: harness === null ? "the finder names no harness with an effort axis" : `harness ${harnessSlug} has no ${effort} effort level` });
+      }
+      finderModels[stage].push({
+        finder: slug, kind: finder.kind ?? null, slot, family: familySlug, harness: harnessSlug,
+        model: model?.slug ?? null, cli_model: cliModel, tier: model?.tier ?? null, role_tier: roleTier,
+        model_source: modelSource,
+        effort: effortIgnored ? null : effort, requested_effort: effort, effort_source: effortSource,
+        ...(unselectableModel === null ? {} : { unselectable_model: unselectableModel }),
+      });
+    }
+  }
+  for (const slug of Object.keys(overrides)) {
+    if (!listed.has(slug) && finderBySlug.has(slug) && finderBySlug.get(slug).kind !== "pr") {
+      warnings.push({ code: "finder-override-unused", finder: slug,
+        message: `[finder.${slug}] configures a finder no confidence stage lists this run` });
+    }
+  }
+  return { finder_models: finderModels, errors, warnings, disclosures };
+}
+
+// An agent finder has no default model to keep (harmon-devkit#2298).
+const agentWithoutModel = (source) => `the finder is unavailable until the registry ${source === "unresolved" ? "has one default model at its tier, or a `model` on the finder" : "names a model id for its harness"}`;
+
+// One finder_models entry as the (finder → model, effort, source) line the
+// text report prints; render-dev-flow.mjs renders the same fields for the PR.
+function formatFinderModel(entry) {
+  const model = entry.model === null
+    ? `${entry.kind === "agent" ? `none, ${agentWithoutModel(entry.model_source)}` : "harness default"} (${entry.model_source}${entry.unselectable_model ? `: ${entry.unselectable_model} not selectable` : ""})`
+    : `${entry.cli_model ?? entry.model} (${entry.model}, ${entry.tier}; ${entry.model_source})`;
+  const effort = entry.requested_effort === null ? `default (${entry.effort_source})`
+    : entry.effort === null ? `${entry.requested_effort} ignored (${entry.effort_source})`
+      : `${entry.effort} (${entry.effort_source})`;
+  return `${entry.finder} [${entry.slot}]: model ${model} · effort ${effort}`;
+}
+
 function loadTomlFile(filePath) {
   const text = readFileSync(filePath, "utf8");
   return parseToml(text);
@@ -4102,6 +4847,7 @@ function cliReportV3(resolved, args, branchCrossValidation) {
     const line = (label, block) => console.log(`${label}: ${Object.entries(block).map(([k, e]) => `${k}=${show(e)}`).join(" ")}`);
     console.log(`schema_version: 3 (source: ${resolved.source})`);
     line("orchestration", resolved.orchestration);
+    line("session_defaults", resolved.session_defaults);
     line("run", { rigor: resolved.run.rigor, strategy: resolved.run.strategy });
     for (const block of ["rounds", "breadth", "gates", "roles"]) line(`run.${block}`, resolved.run[block]);
     const risk = resolved.run.risk;
@@ -4208,6 +4954,8 @@ function cliResolve(args) {
       profile: args.profile,
       lanes: args.lanes === undefined || args.lanes === "auto" ? args.lanes : Number(args.lanes),
       maxInFlight: args["max-in-flight"] === undefined ? undefined : Number(args["max-in-flight"]),
+      fullGateRuns: args["full-gate-runs"] === undefined ? undefined : Number(args["full-gate-runs"]),
+      maxConcurrentFullGates: args["max-concurrent-full-gates"] === undefined ? undefined : Number(args["max-concurrent-full-gates"]),
       acceptSchemaV3: true,
       finderEvidence,
       registryDoc: branchRegistryDoc,
@@ -4235,6 +4983,13 @@ function cliResolve(args) {
     try {
       const candidate = resolveV2WithSources(doc, candidateOptions(doc, mergeBaseDoc, resolutionOptions));
       const issues = crossValidate(candidate, branchRegistryDoc, taskTargets, { registrySupplied: true });
+      // The candidate's [finder.*] settings are checked against the candidate
+      // registry too, so a branch learns its override is invalid before it
+      // lands. Diagnostics only: nothing here reaches the governing
+      // finder_models, disclosures, governing inputs or exit status.
+      if (registryShapeErrors(branchRegistryDoc).length === 0) {
+        issues.push(...resolveFinderModels(candidate, branchRegistryDoc).errors);
+      }
       branchCrossValidation = {
         errors: issues.filter((e) => !e.startsWith("indeterminate:")),
         indeterminate: issues.filter((e) => e.startsWith("indeterminate:")),
@@ -4290,12 +5045,28 @@ function cliResolve(args) {
   // and stage affinity — because an added slug the registry does not know
   // is exactly as unrunnable as a configured one.
   crossErrors.push(...validateSelectedFinders(resolved, registryDoc, selectionResult.disclosures ?? [], { registrySupplied, governingInputs }));
+  // Per-finder model and effort (harmon-devkit#942), from the governing
+  // registry and the governing policy's finder_policy — after the per-run
+  // selection, so an added finder is resolved like a configured one. Without
+  // a usable registry there is nothing to resolve against: finder_models is
+  // omitted and the runners fall back to their script defaults, saying so.
+  const finderSettings = resolved.finder_policy?.overrides ?? {};
+  const finderWarnings = [];
+  if (registrySupplied && registryShapeErrors(registryDoc).length === 0) {
+    const finderModels = resolveFinderModels(resolved, registryDoc);
+    resolved.finder_models = finderModels.finder_models;
+    crossErrors.push(...finderModels.errors);
+    finderWarnings.push(...finderModels.warnings);
+    resolved.disclosures = [...(resolved.disclosures ?? []), ...finderModels.disclosures];
+  } else if (Object.keys(finderSettings).length > 0) {
+    crossErrors.push(`indeterminate: ${registrySupplied ? "the registry is malformed" : "no registry was supplied"} — [finder.*] model and effort settings could not be checked`);
+  }
 
   // A derived Tier the governing policy cannot compute is indeterminate, not
   // an error and never a guess (applyTierInputs): it folds into exit 3.
   const indeterminate = [...crossErrors.filter((e) => e.startsWith("indeterminate:")), ...resolved.tier_indeterminate];
   const hardErrors = crossErrors.filter((e) => !e.startsWith("indeterminate:"));
-  const warnings = [...resolved.warnings, ...tierAchievabilityWarnings(resolved, registryDoc)];
+  const warnings = [...resolved.warnings, ...registryTierAliasWarnings(resolved, registryDoc), ...tierAchievabilityWarnings(resolved, registryDoc), ...finderWarnings];
 
   const { tier_indeterminate: _tierIndeterminate, ...reported } = resolved;
   const output = { ...reported, warnings, cross_validation: { errors: hardErrors, indeterminate }, branch_cross_validation: branchCrossValidation };
@@ -4311,7 +5082,8 @@ function cliResolve(args) {
       `rounds[${resolved.rounds.policy}]: challenge<=${resolved.rounds.challenge} review<=${resolved.rounds.review} ` +
         `integration<=${resolved.rounds.integration} (+${resolved.rounds.integration_exempt} exempt) ` +
         `remediation<=${resolved.rounds.remediation} ` +
-        `min_rounds=${resolved.rounds.min_rounds} wall_clock_min=${resolved.rounds.wall_clock_min}`,
+        `min_rounds=${resolved.rounds.min_rounds} wall_clock_min=${resolved.rounds.wall_clock_min} ` +
+        `full_gate_runs=${resolved.rounds.full_gate_runs ?? "unbounded"}`,
     );
     if (resolved.breadth) {
       console.log(`breadth[${resolved.breadth.policy}]: max_agent_runs=${resolved.breadth.max_agent_runs} max_parallel_agents=${resolved.breadth.max_parallel_agents} max_in_flight=${resolved.breadth.max_in_flight}`);
@@ -4326,9 +5098,28 @@ function cliResolve(args) {
             : ""),
       );
     }
-    console.log(`gates[${resolved.gates.source}]: round_code=${resolved.gates.round_code} round_docs=${resolved.gates.round_docs} secret_scan=${resolved.gates.secret_scan} pre_pr=${resolved.gates.pre_pr}`);
+    console.log(
+      `gates[${resolved.gates.source}]: round_code=${resolved.gates.round_code} round_docs=${resolved.gates.round_docs} ` +
+        `secret_scan=${resolved.gates.secret_scan} pre_pr=${resolved.gates.pre_pr} ` +
+        `max_concurrent_full_gates=${resolved.gates.max_concurrent_full_gates ?? "unbounded"}`,
+    );
     const integration = resolved.stages.integration;
     console.log(`stage[integration]: finders=[${integration.finders.join(", ")}] review_trigger=${integration.review_trigger}`);
+    for (const [stage, entries] of Object.entries(resolved.finder_models ?? {})) {
+      for (const entry of entries) console.log(`finder[${stage}] ${formatFinderModel(entry)}`);
+    }
+    if (resolved.session_defaults) {
+      const sd = resolved.session_defaults;
+      console.log(
+        `session_defaults: dispatch_order=${sd.dispatch_order} refill_freed_slot=${sd.refill_freed_slot} ` +
+          `mid_session_additions=${sd.mid_session_additions} ` +
+          `on_usage_limit=${sd.on_usage_limit} follow_up_filing=${sd.follow_up_filing} ` +
+          `always_ask=[${sd.always_ask.join(", ")}] lane_permission_prompts=${sd.lane_permission_prompts} ` +
+          `escalation_channel=${sd.escalation_channel} ` +
+          `teardown_after_merge={branches=${sd.teardown_after_merge.branches},worktrees=${sd.teardown_after_merge.worktrees},tabs=${sd.teardown_after_merge.tabs}} ` +
+          `run_retro=${sd.run_retro} status_board_cadence_minutes=${sd.status_board_cadence_minutes} status_board_style=${sd.status_board_style}`,
+      );
+    }
     const implementer = resolved.roles.implementer;
     console.log(
       `implementer tier: ${implementer.tier} (source: ${implementer.source}; profile: ${implementer.profile_tier})` +
@@ -4340,9 +5131,15 @@ function cliResolve(args) {
       console.log("disclosures (for the PR body):");
       for (const d of resolved.disclosures) {
         console.log(
-          d.code === "role-tier-floor"
-            ? `  - ${d.role} tier ${d.tier} is below the implementer's ${d.implementer_tier} (${d.implementer_source})`
-            : `  - ${d.role} tier ${d.tier} is off-profile (profile ${d.profile_tier}; source ${d.source})`,
+          d.code === "gate-budget-override"
+            ? `  - gate ${d.setting} ${d.value} overrides policy baseline ${d.baseline} (source ${d.source})`
+            : d.code === "role-tier-floor"
+              ? `  - ${d.role} tier ${d.tier} is below the implementer's ${d.implementer_tier} (${d.implementer_source})`
+              : d.code === "off-profile-finder-model"
+                ? `  - ${d.stage} finder ${d.finder} model ${d.model} (${d.tier}) is off-profile (${d.role} tier ${d.role_tier}; source ${d.source})`
+                : d.code === "finder-effort-ignored"
+                  ? `  - ${d.stage} finder ${d.finder} effort ${d.effort} ignored: ${d.reason} (source ${d.source})`
+                  : `  - ${d.role} tier ${d.tier} is off-profile (profile ${d.profile_tier}; source ${d.source})`,
         );
       }
       for (const entry of finderOverrides) {
@@ -4568,6 +5365,20 @@ function tryDelegateToClosure(argv) {
   // written before it (one that accepts any flag) would ignore
   // --merge-base-policy-absent and let the branch's own policy govern, the
   // one outcome the flag exists to prevent. Refuse rather than drop it.
+  const wantsGateBudgetOptions = passthrough.some((a) => GATE_BUDGET_OPTIONS.some((flag) => a === `--${flag}` || a.startsWith(`--${flag}=`)));
+  if (wantsGateBudgetOptions) {
+    try {
+      if (!readFileSync(trustedScript, "utf8").includes(GATE_BUDGET_CAPABILITY_MARKER)) {
+        console.error(
+          `devflow-policy: the --closure reader (${trustedScript}) predates --full-gate-runs/--max-concurrent-full-gates — refusing`,
+        );
+        return 1;
+      }
+    } catch (err) {
+      console.error(`devflow-policy: could not inspect --closure gate-budget support: ${err.message}`);
+      return 1;
+    }
+  }
   const wantsAbsentBase = passthrough.some((a) => a === "--merge-base-policy-absent" || a.startsWith("--merge-base-policy-absent="));
   if (wantsAbsentBase) {
     let trustedSource = "";
@@ -4668,6 +5479,20 @@ function main() {
       }
       if (args["max-in-flight"] !== undefined && !count(args["max-in-flight"])) {
         throw new PolicyError("option --max-in-flight must be an integer >= 1");
+      }
+      if (args["full-gate-runs"] !== undefined) {
+        const parsed = count(args["full-gate-runs"]) ? Number(args["full-gate-runs"]) : NaN;
+        requireBoundedPositiveInt(parsed, FULL_GATE_RUNS_MIN, FULL_GATE_RUNS_MAX, "full_gate_runs", "option --full-gate-runs");
+      }
+      if (args["max-concurrent-full-gates"] !== undefined) {
+        const parsed = count(args["max-concurrent-full-gates"]) ? Number(args["max-concurrent-full-gates"]) : NaN;
+        requireBoundedPositiveInt(
+          parsed,
+          MAX_CONCURRENT_FULL_GATES_MIN,
+          MAX_CONCURRENT_FULL_GATES_MAX,
+          "max_concurrent_full_gates",
+          "option --max-concurrent-full-gates",
+        );
       }
     }
   } catch (err) {
