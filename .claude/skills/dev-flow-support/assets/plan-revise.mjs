@@ -144,7 +144,7 @@ function readPlanPolicy(policyFile, operatorPins = []) {
 // pull request disclose them. The slate's answers about rigor and the gate budget stay out, also
 // where a profile copied them: each lane's own resolution discloses both, and the slate's would
 // claim a value the lane may not have. A gate pin already in the profile is the lane's own.
-const RESOLVED_PIN = /^intake (?:rigor|full-gates-per-issue|full-gates-at-once) = /
+const RESOLVED_PIN = /^intake (?:(?:rigor|full-gates-per-issue|full-gates-at-once) = |agent-runs = .*"source":"profile")/
 function withSlatePins(plan, policy) {
   if (![policy, plan.policy].every((entry) => Array.isArray(entry.operator_pins))) return policy // refused by the plan schema
   const own = policy.operator_pins.filter((pin) => !RESOLVED_PIN.test(pin))
@@ -1434,7 +1434,8 @@ function decisionWrite(command, args) {
       if (next === lane.run_id || document.revisions.some(({ plan }) => [...plan.lanes, ...(plan.retained_lanes ?? []).map((entry) => entry.lane)].some((entry) => entry.run_id === next)) || pathExists(join(root, 'runs', next))) throw new Refusal('replacement requires a fresh unused run_id')
       if (!plan.lane_profiles) throw new Refusal('replacement requires complete lane_profiles')
       if (!args.policy) throw new UsageError('--policy is required (resolved-policy JSON)')
-      const policy = readPlanPolicy(args.policy, plan.lane_profiles.find((entry) => entry.lane === lane.lane).policy.operator_pins)
+      // The new resolution states its own gate values: a gate pin of the profile it replaces would keep a superseded one.
+      const policy = readPlanPolicy(args.policy, plan.lane_profiles.find((entry) => entry.lane === lane.lane).policy.operator_pins.filter((pin) => !GATE_PIN.test(pin)))
       lane.run_id = next
       // A new run starts with the same effective fence, including prior expansions.
       if (lane.expansions.length) lane.fence = effectiveFence(lane)

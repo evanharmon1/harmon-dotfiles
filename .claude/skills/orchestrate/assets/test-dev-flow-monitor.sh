@@ -1043,7 +1043,7 @@ save(join(root, 'slates', planDoc.slate_id, 'plan.json'), planDoc)
 const briefTemplate = readFileSync(join(fixture, 'brief.envelope/valid/minimal.md'), 'utf8')
 const facts = JSON.parse(briefTemplate.match(/```json\n([\s\S]*?)\n```/)[1])
 Object.assign(facts, { run_id: lane.run_id, branch: lane.branch, generation: 2, record_directory: runDir,
-  active_state_path: pointer, worktree_path: repo, deadline: '2099-01-01T00:00:00Z',
+  active_state_path: pointer, worktree_path: repo, report_path: join(runDir, 'lane-report-a1.md'), deadline: '2099-01-01T00:00:00Z',
   issue: { number: 935, title: 'fixture', url: 'https://github.com/example/repo/issues/935' } })
 facts.claim_handoff.branch = lane.branch
 facts.sentinels = { ready: 'MERGE-READY-planning-a1', handoff: 'DRAFT-PUBLISHED-planning-a1', blocked: 'BLOCKED-planning-a1', attempt_nonce: 'a1' }
@@ -1197,12 +1197,15 @@ terminal.outcome_transitions = [{ seq: 0, ...terminalOutcome, prev_digest: 'gene
   digest: chainDigest(terminalOutcome, 'genesis') }]
 save(runFile, terminal)
 rmSync(pointer)
+// The end of a run retires its pointer. That blocks nothing: with no other lane to name a revision there is no
+// watcher command, and the pull request is named as unwatched instead of being dropped.
 const unpinnedTerminal = invoke()
-assert.equal(unpinnedTerminal.status, 1, unpinnedTerminal.stdout + unpinnedTerminal.stderr)
+assert.equal(unpinnedTerminal.status, 0, unpinnedTerminal.stdout + unpinnedTerminal.stderr)
 assert.equal(JSON.parse(unpinnedTerminal.stdout).lanes.length, 1, unpinnedTerminal.stdout + unpinnedTerminal.stderr)
 assert.equal(JSON.parse(unpinnedTerminal.stdout).lanes[0].outcome, 'abandoned')
 assert.equal(JSON.parse(unpinnedTerminal.stdout).watcher, null)
-assert.match(unpinnedTerminal.stdout, /lacks a matching kickoff-pinned registry revision/)
+assert.deepEqual(JSON.parse(unpinnedTerminal.stdout).unwatched.map(entry => [entry.lane, entry.reason]),
+  [[JSON.parse(unpinnedTerminal.stdout).lanes[0].lane, 'no lane names a pinned registry revision, so there is no watcher command']])
 save(pointer, originalPointer)
 assert.equal(invoke().status, 0, 'terminal run with retained pin should remain watchable')
 save(runFile, run)
@@ -1252,6 +1255,65 @@ Object.assign(retainedIssue, priorIssue)
 delete revision.plan.retained_lanes
 rehash()
 assert.equal(invoke().status, 0)
+// An optional launch record may change argv, never the state root. Even failed identity
+// checks stay offline. The expected report is the exact path from the validated brief.
+const surfaceFile = join(root, 'slates', planDoc.slate_id, 'orchestrator', lane.run_id, 'a1', 'surface.json')
+const launch = { slate: planDoc.slate_id, run_id: lane.run_id, nonce: 'a1', lane: lane.lane, branch: lane.branch,
+  repo: 'bound/delivery', agent: 'local-agent', workspace: 'w23', tab: 'w23:tQ', pane: 'w23:pQ' }
+const offlineCalls = join(temporary, 'unexpected-resume-calls')
+const offlineBin = join(temporary, 'offline-bin')
+for (const cli of ['gh', 'herdr']) {
+  save(join(offlineBin, cli), `#!/bin/sh\necho ${cli} >> '${offlineCalls}'\nexit 1\n`)
+  chmodSync(join(offlineBin, cli), 0o755)
+}
+const offline = () => {
+  const before = snapshot(root)
+  const oldPath = process.env.PATH
+  process.env.PATH = offlineBin + ':' + oldPath
+  const result = invoke()
+  process.env.PATH = oldPath
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.deepEqual(snapshot(root), before)
+  assert.ok(!readdirSync(temporary).includes('unexpected-resume-calls'))
+  return JSON.parse(result.stdout)
+}
+const expectCloud = () => {
+  const projected = offline()
+  assert.deepEqual(projected.watcher.argv, view.watcher.argv)
+  assert.equal(projected.lanes[0].pane_watch.mode, 'cloud')
+  assert.ok(projected.lanes[0].pane_watch.reason)
+}
+expectCloud()
+save(surfaceFile, launch)
+const local = offline()
+assert.ok(local.watcher.argv.includes(`local-agent:935-plan:a1:bound/delivery:${facts.report_path}:planning`))
+assert.equal(local.watcher.argv[local.watcher.argv.indexOf('--pane') + 1], 'planning=w23:pQ')
+assert.equal(local.watcher.argv[local.watcher.argv.indexOf('--pr') + 1], 'planning=123')
+const prRows = join(root, 'slates', planDoc.slate_id, 'lane-watch.state')
+save(prRows, `PR\tlocal-agent\t#123 OPEN head=${head}\t\nPR\tplanning\t#123 OPEN head=${'b'.repeat(40)}\t\n`)
+const latest = offline().lanes[0].facts.newest_known_head
+rmSync(prRows)
+save(surfaceFile, { ...launch, repo: 'Bound/Delivery' })
+assert.deepEqual([latest.head, latest.named_by?.includes('watcher'), offline().lanes[0].pane_watch.mode], [head, true, 'local'])
+for (const [key, value] of Object.entries({ slate: 'other', run_id: 'earlier', nonce: 'a0', lane: 'Planning',
+  branch: '935-Plan', repo: 'bound/other', agent: 'bad:name', pane: 'w23:pQ\n', workspace: null, tab: [] })) {
+  save(surfaceFile, { ...launch, [key]: value })
+  expectCloud()
+}
+save(surfaceFile, '{cut')
+expectCloud()
+rmSync(surfaceFile)
+const decoySurface = join(temporary, 'decoy-surface.json')
+save(decoySurface, launch)
+symlinkSync(decoySurface, surfaceFile)
+expectCloud()
+rmSync(surfaceFile)
+save(surfaceFile, launch)
+save(join(runDir, 'lane-brief-a1.md'), brief.replace(JSON.stringify(facts.report_path), '"/report:bad"'))
+expectCloud()
+save(join(runDir, 'lane-brief-a1.md'), brief)
+rmSync(surfaceFile)
+console.log('  PASS: resume checks every launch field, rejects links and unusable paths, and never calls gh or Herdr')
 // Conflicting attempts and corrupted records never yield an actionable watcher.
 save(join(runDir, 'lane-brief-a2.md'), brief.replaceAll('-a1', '-a2').replace('"attempt_nonce":"a1"', '"attempt_nonce":"a2"'))
 const ambiguous = invoke()
@@ -1958,6 +2020,10 @@ const firstEnds = (state, next) => ({ set: () => save(watcherFile, `TERMINAL\tac
   see: seen => assert.deepEqual(queueNext(seen), [next, 'await-merge-queue'], state), undo: () => rmSync(watcherFile) })
 const parkedStatus = join(dir(lanes.parked), 'lane-status-a1.json')
 const handedOff = json(parkedStatus)
+const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
+const cancelParked = () => save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
+  from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
+const cardsOf = (seen, item) => seen.checkpoint.cards.filter(card => card.run_id === item.run_id).map(card => card.kind)
 // What the lane at the head of the queue still asks for comes before its turn.
 const headAsks = (status, next) => ({ set: () => save(parkedStatus, { ...handedOff, ...status }), see: seen => assert.equal(queueNext(seen)[0], next), undo: () => save(parkedStatus, handedOff) })
 const promotedForeign = () => { const run = readyForReview(bound); save(boundFile, { ...run, promotion: { ...run.promotion, head: heads[other].newer } }) }
@@ -1967,7 +2033,9 @@ const promotedSecond = (merged, next) => ({ set: () => {
   // The first lane's own pull request is out of draft here, and that never holds it up.
   if (merged) save(watcherFile, `TERMINAL\tacme/other#1906\tMERGED:${heads[other].newer}\t\nWATCHING\tacme/facts#1905\t${newer}:false\t\n`)
 }, see: seen => {
-  assert.ok(seen.blockers.some(item => item.lane === 'foreign'), 'a promoted lane without its pointer is a blocker')
+  // A promotion retires the pointer, so its absence is no blocker (#2527, item 1); the pull request stays watched.
+  assert.deepEqual([seen.blockers, seen.unwatched], [[], []])
+  assert.ok(seen.watcher.argv.includes('foreign:1906:retained:acme/other:pr'))
   assert.deepEqual(queueNext(seen), next)
 }, undo: () => { renameSync(`${pointerFor(lanes.foreign)}.retired`, pointerFor(lanes.foreign)); rmSync(watcherFile, { force: true }) } })
 // The PR row of the watcher: written first, it can name a head that no later read of the pull request confirmed.
@@ -2015,6 +2083,9 @@ const cases = [
     }, see: seen => {
       const { undecided, round_in_progress: current } = find(seen, lanes.unread).facts
       assert.deepEqual([undecided.count, current.round], [1, null])
+      // That round used its number up, although nobody could adjudicate it.
+      const { adjudicated_rounds: decided, used_rounds: used, remaining } = find(seen, lanes.unread).checkpoint.budgets.challenge
+      assert.deepEqual([decided, used, remaining], [1, 2, policy.caps.challenge - 2])
     }, undo: () => { save(unreadRun, unreadRecord); save(unreadPolicy, unreadSlots) } }],
   [firstEnds('CLOSED', 'maintainer-decision'),
     { set: () => withChecks(null), see: seen => isMissing(find(seen, lanes.foreign).facts.ci, /lists no required check/) },
@@ -2039,7 +2110,12 @@ const cases = [
     isMissing(find(seen, lanes.foreign).facts.codex_cycles, /bound to another pull request before/)
     assert.deepEqual(seen.checkpoint.codex_cycles.unread.map(item => item.run_id), [lanes.foreign.run_id])
   } }],
-  [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') }],
+  [{ set: () => boundAt([1806, '2026-08-29T09:08:00Z'], [1906, '2026-08-29T09:09:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') },
+    // Nobody is asked to answer the question of a cancelled workflow.
+    { set: () => { cancelParked(); save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }) }, see: seen => {
+      assert.ok(find(seen, lanes.parked).checkpoint.pending_decisions.some(item => item.request_id === 'DR-9'))
+      assert.deepEqual([queueNext(seen)[0], cardsOf(seen, lanes.parked), cardsOf(seen, lanes.override)], ['close-abandoned', [], ['question']])
+    }, undo: () => { save(parkedFile, parkedRun); save(parkedStatus, handedOff) } }],
   // A single binding later than the pass is how two stored runs look; it takes nothing away.
   [{ set: () => boundAt([1906, '2026-08-29T23:00:00Z']), see: seen => assert.equal(reviewOf(lanes.foreign)(seen).verdict, 'clean') },
     // The order of the queue decides, not the order of the lanes.
@@ -2053,6 +2129,11 @@ const cases = [
   // The second in the queue is promoted, and its pointer retired as `promote` does: the first one waits, until that
   // pull request has ended. An answered question holds nobody up.
   [promotedSecond(false, ['await-merge-queue', 'observe-pr'])],
+  // A pointer that names another run is not a retired one: that promoted lane is still refused.
+  [{ set: () => { promotedForeign(); save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: 'run-of-somebody-else' }) }, see: seen => {
+    assert.match(seen.blockers.find(item => item.lane === 'foreign').reason, /lacks a matching kickoff-pinned registry revision/)
+    assert.deepEqual([seen.watcher, seen.unwatched.map(item => item.lane)], [null, ['foreign']])
+  }, undo: () => save(pointerFor(lanes.foreign), { ...json(pointerFor(lanes.foreign)), run_id: lanes.foreign.run_id }) }],
   [promotedSecond(true, ['take-queue-turn', 'record-merge']),
     { set: () => { save(parkedStatus, { ...handedOff, state: 'decision-request', request_id: 'DR-9' }); save(parkedFile, { ...parkedRun, interventions: [{ kind: 'asked', at: '2026-08-29T10:01:00Z', note: 'answered DR-9: go on' }] }) },
       see: () => {}, undo: () => { save(parkedStatus, handedOff); save(parkedFile, parkedRun) } }],
@@ -2101,9 +2182,7 @@ publish()
 save(join(repo, '.git/info/grafts'), `${side} ${newer}\n`)
 // An action nobody reconciled yet still comes before the fix, also once the run has ended.
 save(boundFile, { ...bound, outcome: 'escalated', stage_transitions: bound.stage_transitions.map(item => ({ exit: 'escalated', ...item })), outcome_transitions: chained({ outcome: 'escalated', at: '2026-08-29T09:30:00Z' }) })
-const { seq: stopSeq, digest: stopDigest, prev_digest: stopPrevious, ...stopped } = directed
-save(parkedFile, { ...parkedRun, directives: chained({ ...stopped, kind: 'cancel-workflow', at: '2026-08-29T09:40:00Z', head: newer, transition_index: parkedRun.stage_transitions.length - 1,
-  from_stage: 'integration', to_stage: null, ended_stages: [], carried_findings: [] }) })
+cancelParked()
 save(join(dir(lanes.foreign), 'monitor.json'), { version: 1, cursor: null, actions: [{ event: 'push-1', action: 'push', state: 'reserved', expected_head: heads[other].newer }] })
 const lent = resume()
 rmSync(join(repo, '.git/info/grafts'))
@@ -2242,7 +2321,8 @@ const lifeRows = join(root, 'slates/life/lane-watch.state')
 const behindIs = async (...draftStates) => {
   const next = []
   for (const draft of draftStates) {
-    if (draft !== null) save(lifeRows, `WATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
+    // Read an hour after the promotion of 09:30.
+    if (draft !== null) save(lifeRows, `BEHIND-POLL\tacme/facts#1950\t${Date.parse('2026-08-29T10:30:00Z') / 1000}\t\nWATCHING\tacme/facts#1950\t${newer}:${draft}\t\n`)
     next.push((await at2('2026-08-29T12:00:00Z')).lanes.find(item => item.lane === 'behind').checkpoint.next.action === 'take-queue-turn' ? 'its turn' : 'waits')
     rmSync(lifeRows, { force: true })
   }
@@ -2275,7 +2355,7 @@ move('queue-order', '--input', join(life, 'order.json'))
 assert.deepEqual(await behindIs(null, false), ['its turn', 'waits'], 'both parked')
 // A finished run gets a fresh one for its fix, and until that is set up it has spent nothing.
 run(lived, 'handoff', { mutate: record => Object.assign(record, readyForReview(record)) })
-assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: 'live check promoted PR' }, 'promoted')
+assert.deepEqual(await stands(), { ...waits, slot: 'promoted', stage: '🏁 promoted', next: "waits for the maintainer's merge (live check)" }, 'promoted')
 move('fix-request', '--issue', '950')
 assert.deepEqual(await stands(), asked, 'fix requested after the promotion')
 assert.deepEqual(await behindIs(null, false, true), ['waits', 'waits', 'its turn'], 'a fix requested')

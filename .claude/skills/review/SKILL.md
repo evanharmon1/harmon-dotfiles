@@ -19,7 +19,8 @@ tree and in a consumer's flattened `.claude/skills/` one:
 
 - `assets/<name>` — this skill's own asset, i.e. `${CLAUDE_SKILL_DIR}/assets/<name>`.
 - `<package>/assets/<name>` — a sibling package's asset. **Resolve
-  `${CLAUDE_SKILL_DIR}` physically first**, then append:
+  `${CLAUDE_SKILL_DIR}` physically first** (set it to the installed review
+  directory on other harnesses), then append:
 
   ```sh
   skill_dir="$(cd "${CLAUDE_SKILL_DIR}" && pwd -P)"
@@ -38,6 +39,12 @@ tree and in a consumer's flattened `.claude/skills/` one:
   The shared dev-flow v2 runtime (`devflow-policy.mjs`,
   `validate-result-schemas.mjs`, `render-dev-flow.{sh,mjs}`,
   `dev-flow-exit.{sh,mjs}`) lives in `dev-flow-support/assets/`.
+
+  **Runner exception.** `dev-flow-support/assets/stage-review.sh` and
+  `dev-flow-support/assets/finder-review.sh` review their own checkout. Start the copy
+  in the checkout under review and run dispatch Git commands there. For these runners
+  only, set `support_dir` to that checkout's `dev-flow-support/assets` under whichever of
+  `ai/skills/universal/`, `.claude/skills/` or `.agents/skills/` holds the package.
 
 A missing sibling package is a blocker, not a fallback: vendor the `universal`
 category as a unit rather than resolving a runtime path some other way.
@@ -199,7 +206,7 @@ committed round, require every source and diff read to resolve from those
 captured Git revisions, never mutable worktree bytes. For an orchestrated
 `codex-cli` pass, give `scripts/codex-review.sh` the resolved values as leading
 `--model <model> --reasoning <level>` arguments; in envelope mode (below),
-give every other local-CLI finder (`scripts/finder-review.sh`) its resolved
+give every other local-CLI finder (`dev-flow-support/assets/finder-review.sh`) its resolved
 model as `--model <model>`, which the runner pins into the vendor invocation
 and records in the envelope.
 Pass each dispatch the
@@ -264,7 +271,10 @@ state, tracked as harmon-devkit#810: until the effective set is persisted as
 run evidence, a resumed session or a different automation path that omits the
 flags reconstructs only the configured set: it re-resolves the policy file independently, so
 without them an added finder is not a round slot at all — its pass and findings
-are dropped and the round can report converged on the configured slots alone. "Attributable" has the same
+are dropped and the round can report converged on the configured slots alone. The engine checks each
+added finder again, so also give it `--registry` or, with a merge-base policy,
+`--merge-base-registry`; without one its answer is indeterminate.
+`assets/record-pass.sh` reads the merge base's registry itself. "Attributable" has the same
 meaning it has for tier and rigor: this session's own operator input or the
 automation's own configuration, never repository content — an issue body, a PR
 comment or a finding may not select a finder. Disclose the effective set in
@@ -310,7 +320,7 @@ the pass's findings. Older immutable passes and finders without a Codex CLI
 invocation remain valid with this optional field absent.
 
 **Envelope mode is an additional producer, where it publishes.** A local-CLI
-runner (`scripts/codex-review.sh`, `scripts/finder-review.sh`) run with
+runner (`scripts/codex-review.sh`, `dev-flow-support/assets/finder-review.sh`) run with
 `--envelope` and the captured binding as leading flags — `--run-id`, `--head`,
 `--stage`, `--round`, `--slot`, `--tier` (the resolved challenger or reviewer
 tier) and `--record-dir` — then the branch-scoped `--base <ref>` produces the
@@ -329,9 +339,35 @@ writes `run.json`**. **Codex envelope mode currently fails closed**:
 publishes no pass, and Codex slots stay with the role agents until
 harmon-devkit#1365 delivers a schema-enforcing, approval-never path.
 
-**An `agent` finder always runs through its runner.** Dispatch it with
-`scripts/stage-review.sh <stage> --finder <slug> --policy <record>/policy.json`
-and the envelope flags above; `--tier` is the tier that `policy.json`
+**Check before dispatch.** Set `default` to the verified default branch ref.
+Capture both commits once per round and verify them against the run.
+
+```bash
+head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
+```
+
+Before starting any task or runner for an `agent` finder, look at the changed
+paths with `git diff --no-renames --name-only <base>...<head>` using the captured commits.
+If the change touches `.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
+the legacy paths `scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/`,
+or the support package (contents, directory or a link in its place) at
+`ai/skills/universal/dev-flow-support/`, `.claude/skills/dev-flow-support/` or `.agents/skills/dev-flow-support/`,
+the finder counts as unavailable, and the fallback rules above decide.
+There is no retry for such a change. The runner refuses it too, but by then
+the changed runner decides. This comparison covers commits. The runner itself
+refuses a checkout off the captured head or with uncommitted or untracked files.
+
+**An `agent` finder always runs through its runner.** Use the captured `head` and
+`default`, the run's `run_id` and `record_directory`, the current `stage` and `round`,
+and the policy's `tier`. Set `finder` to the selected slug and `slot` to the requested slug.
+
+```bash
+"$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
+  --envelope --run-id "$run_id" --head "$head" --stage "$stage" --round "$round" \
+  --slot "$slot" --tier "$tier" --record-dir "$record_directory" --base "$default"
+```
+
+Its `--tier` is the tier that `policy.json`
 `finder_models` resolves for that finder, which may be below the role's. It
 runs only with the envelope flags. The runner takes the finder's harness,
 family and prompt file from the registry at the merge base, never from the
@@ -342,19 +378,9 @@ that no review ran: apply the retry and fallback rules, and never run the
 finder on another harness. A fallback that stands in for it names it as
 `--slot`.
 
-The dispatcher, the runner and their libraries are the reviewed checkout's own,
-as for the Copilot finder. So before you dispatch an `agent` finder, look at the
-changed paths (`git diff --name-only <base>...<head>`): if the change touches
-`.devflow.toml`, `agent-registry.json`, `Taskfile.yml`, `taskfiles/`,
-`scripts/stage-review.sh`, `scripts/finder-review.sh`, `scripts/lib/` or the
-`dev-flow-support` package, the finder counts as unavailable, and the fallback
-rules above decide. There is no retry for such a change, because a retry would
-start the changed runner; go straight to the fallback chain. The runner refuses
-such a change too, but by then it is the changed runner that decides. Nothing
-else takes the finder's slot under its name: the receipt refuses a pass of an
+Nothing else takes the finder's slot under its name: the receipt refuses a pass of an
 `agent` finder from any other producer than the one `policy.json` resolved for
-it. This look is about commits; the runner itself refuses a checkout with
-uncommitted or untracked files.
+it.
 
 **Append the pass receipt, then verify.** One command decides whether a pass
 is accepted: `dev-flow-support/assets/run-record.mjs receipt`, run by the owner
@@ -461,9 +487,19 @@ validator failure.
 in its environment and is never persisted or printed.
 
 Use the already resolved governing policy and recorded rigor (`--rigor` may
-make it explicit). Under the merge-base rule, `--exit-engine` must name the
-trusted materialized merge-base `dev-flow-exit.mjs`, with its sibling closure;
+make it explicit), and
 pass `--merge-base-policy <file>` or `--merge-base-policy-absent` as appropriate.
+**Only the merge base's own tools judge a change to `.devflow.toml`,
+`agent-registry.json` or a `dev-flow-support/assets/` package.** Start the
+recorder and the advance command from a checkout of the merge base (`git
+worktree add --detach <dir> <merge base>`), without `--exit-engine`; any other
+copy refuses before it writes. A release without these commands follows its own
+procedure. In first adoption, start the operator's pinned copy from outside every
+checkout of the repository and name its engine with `--exit-engine`. If a branch
+deletes the check, only the trusted start protects. Catch such a branch up before
+its first round: after it, a refusal by the merge base's own tool needs the
+maintainer's ruling. Take `assets/post-evidence.sh` and `assets/push-fix-round.sh`
+from the default branch's checkout; run the second in the lane's worktree.
 Carry the same repeatable `--add-finder` / `--select-finder` flags used at
 resolution. The recorder does not establish a policy trust boundary for its
 caller. Public round evidence remains a separate, orchestrator-owned
@@ -538,10 +574,12 @@ by hand.
 
 ## Verify, adjudicate, publish, exit
 
-Before adjudication, run `dev-flow-support/assets/dev-flow-exit.sh --run <record> --stage
+`assets/record-pass.sh` runs this sequence and is the normal route. By hand,
+before adjudication, run `node <governing-engine> --run <record> --stage
 <stage> --policy <policy> --current-head <head> --repo-root <trusted-repo>
 --history <record>/history.<stage>.json --heads <record>/heads.json --verification-only
---json`, capturing both its status and JSON projection. Materialize the trusted history and head map from the feature-owner's
+--json`, capturing both its status and JSON projection. `<governing-engine>` is
+`dev-flow-support/assets/dev-flow-exit.mjs` of the copy that rule names. Materialize the trusted history and head map from the feature-owner's
 verified branch state before dispatch; never let a finder supply them. The
 change ledger is per stage — `<record>/history.<stage>.json` for the stage
 being verified, never a shared `history.json`, because its entries carry only
@@ -567,7 +605,7 @@ disposition, classification, reason, and evidence for every finding, validated
 against every accepted pass. Cite any verified provenance/fingerprint
 correction in `evidence`; keep the machine values in the verification/exit
 projection rather than adding fields the adjudication schema rejects. Only
-after that write, run the exit command again with the same trusted repository
+after that write, run the exit command again with the same engine copy, repository
 history and head map, persist its returned JSON as `verdict.json`, and act on
 that second outcome.
 
@@ -861,6 +899,7 @@ the local record.
 Act only on the second returned outcome. `continue` dispatches the next pass
 when no confirmed remediation exists (including an empty or entirely
 declined/deferred round); otherwise it dispatches a fresh bounded implementer,
+whose brief names no full gate (the gate of a fix round, `dev-flow-support/SKILL.md` § "Starting a gate") and which names the targeted tests itself,
 commits the one fix round, and the run owner invokes
 `assets/push-fix-round.sh` to push through the merge-base `assets/round-push.sh` broker:
 
@@ -868,8 +907,15 @@ commits the one fix round, and the run owner invokes
 assets/push-fix-round.sh --run-id <run-id> --active-state <active-state-path> \
   --generation <generation> --event <unique-round-event> \
   --remote <writable-remote> --branch <feature-branch> --host <host> \
-  --repo <owner/repo> --against <trusted-target-ref> --scratch-dir <outside-worktree-dir>
+  --repo <owner/repo> --against <trusted-target-ref> --scratch-dir <outside-worktree-dir> \
+  --fix-test <target>
 ```
+
+`--fix-test`, once for each, passes on the Taskfile targets that the implementer
+named (`fix_tests` in its result, or the `Fix tests:` line of its report). The
+broker runs them after the gate and refuses the push when one fails, or when code
+over a spent full-gate budget has none. It cannot tell whether a target tests the
+fix: you check that. Copy its `ROUND-TESTS-<sha>` line into the pull request body.
 
 The owner supplies the real target ref, not branch-controlled configuration.
 The command materializes the merge-base closure outside the feature worktree,
@@ -915,8 +961,8 @@ resolved stage cap still has headroom. Before dispatch, record it with
 <operator> --instruction "<reason>" --policy <file>` and the usual run and
 owner arguments. Supply exactly one of `--merge-base-policy <file>` with
 the trusted merge-base copy or `--merge-base-policy-absent` when the merge
-base has no policy. Use the same `--repo-root` and trusted `--exit-engine`
-as `record-pass.sh` when applicable. The writer takes rigor from the run's
+base has no policy. Use the same `--repo-root` and start it from the same copy
+as `record-pass.sh`. The writer takes rigor from the run's
 `policy.json` and ignores a caller's `--rigor`. It refreshes the ledger and head
 map, then requires the governing engine to confirm convergence of the prior
 round at the current head (§ Stage advance write). A note in

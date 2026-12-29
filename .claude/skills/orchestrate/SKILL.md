@@ -156,9 +156,7 @@ In a repository whose `.devflow.toml` has no `[tier.matrix]`, a classified
 issue whose Tier the **derived rung would decide** resolves indeterminate
 (exit 3) and keeps its profile tier. That means no operator tier, no honored
 pin, no `tier:implementer:*` label and no chosen rigor. When one of those
-decides instead, it applies with exit 0; do not stop that run. This includes
-harmon-devkit until its template update to the release carrying
-harmon-init#1475. Disclose it; never guess a Tier.
+decides instead, it applies with exit 0; do not stop that run. Disclose it; never guess a Tier.
 
 **Under a schema v3 policy, rigor follows the issue's Risk as of the
 orchestration's start** (harmon-devkit#2262). When the orchestration starts,
@@ -195,9 +193,8 @@ Runs once per slate, after the session preflight and before
 [Planning](#planning), when an operator is present. The questions live in
 `assets/intake-questions.json`; `assets/intake.mjs` resolves their defaults from
 the policy and asks nothing itself. Run it from the conductor checkout and pass
-`--slate <slate-id>` once the id is chosen. When a run profile of the policy
-(`[run.*]`) governs the session, as in a fleet run, pass `--run <profile>` to
-every call but `resume`, and to the policy resolution.
+`--slate <slate-id>` once the id is chosen. For a named profile, pass
+`--run <profile>` or `--breadth <name>` to each new-session intake call.
 
 1. **Gate question.** Run `intake.mjs questions` and ask its `gate` question
    first, alone: use the defaults, same as the last slate, or customize. Show the
@@ -225,17 +222,18 @@ every call but `resume`, and to the policy resolution.
    before any lane is provisioned. Put the strings from
    `intake.mjs pins --answers <file>` in the genesis input's
    `plan.policy.operator_pins`, never typed by hand. Resolve the plan's policy
-   with the answered rigor and full-gate limits. When the card names an envelope,
-   pass it with `--breadth` for the slate's policy and also when resolving the
-   policy of every lane. The plan's policy cannot change after genesis
-   (harmon-devkit#1023), so an answer changed mid-slate is followed and disclosed
-   but not recorded in the plan.
+   with the answered rigor and full-gate limits. Before genesis, append the JSON
+   array from `intake.mjs args --answers <file>` to every `resolve` for the slate
+   and every lane. After genesis the plan holds the numbers. Use
+   `intake.mjs args --slate <id>` for every addition, replacement and fix.
+   Drop any duplicate `--run` pair from tier output. Stop on conflict.
 
 **Unattended.** With no operator present ask nothing. Record what the command
 says as answers with mode `unattended`; when it says nothing, use `--unattended`
 instead of `--answers`. Every other value comes from the policy.
 **Resumed.** For a slate that has a plan, print `intake.mjs resume --slate <id>`
 and ask nothing, also when it reports that the slate was never asked.
+Replay `intake.mjs args --slate <id>` on every resolution. Use the saved flags verbatim.
 
 The recorded answers govern the later steps, over the default a step names. They
 never skip a gate, a handoff-check condition or an approval § "Orchestrator
@@ -249,7 +247,8 @@ skipped, and the lane is still retired.
 | `session-end` | When dispatch from the ready set stops |
 | `rigor`, `rigor-exceptions` | Policy resolution for the slate and for the named issues |
 | `parallel-lanes`, `in-flight`, `refill-slots` | Every dispatch, and refilling a slot after a handoff |
-| `full-gates-per-issue`, `full-gates-at-once` | The gate budget in each lane brief, and the go for each full gate |
+| `agent-runs` | The monitor's budget for agent runs per issue |
+| `full-gates-per-issue`, `full-gates-at-once` | The command for the full gate in each lane brief: its budget and its ceiling |
 | `implementer`, `challenger`, `reviewer` | Implementer selection and each role dispatch |
 | `review-bots`, `gating-bots` | Each run's `--finder-overrides`, and the handoff check |
 | `usage-limit` | A real usage-limit reply from any lane or role |
@@ -375,13 +374,12 @@ Build and publish the plan in this order:
    `[breadth].max_parallel_agents` directly. Only when Foreman is the dispatcher
    is that working-lane cap intersected with `.foreman.toml`'s `max_parallel`; a
    configured Foreman limit never lowers an interactive run's cap.
-   An operator instruction naming only a lane count ("up to N parallel lanes")
-   sets the working-lane cap. Keep the profile's in-flight cap, raised to N
-   if N is larger, and announce both values. Limits above the profile's need an
-   envelope that has both; with none, the [session intake](#session-intake)
-   refuses them and names the envelopes that allow more. A lower limit is a pin
-   the orchestrator keeps itself; the plan's `parallel_cap` stays the policy's
-   value. Open tabs follow the in-flight
+   Breadth profiles are named defaults. `--breadth standard --max-in-flight 6`
+   keeps three lanes and six agent runs per issue. Any numeric answer fixes
+   lanes and issues in flight across live and retained lanes. Runs follow each
+   issue's rigor unless set by number, named breadth or run profile. Show
+   reader refusals unchanged.
+   Open tabs follow the in-flight
    set, including idle handed-off lanes, rather than the working set; a parked
    or blocked lane's pane may close under § Orchestrator autonomy contract.
 
@@ -777,21 +775,34 @@ directory: live runs, stages, generations, branches, bound PRs, lane statuses,
 unreconciled reservations, terminal pointer prune candidates, and watcher argv.
 Run it from the conductor checkout (or pass `--repo-root DIR`). Its JSON output
 includes `watcher.argv` for `lane-watch.sh`; review it before re-arming the watcher.
-The recovered watcher observes GitHub and durable lane status without guessing
-lost session names. Reconnect local session supervision explicitly when needed.
-Recovered live lanes preserve bound PR numbers and use each brief's recorded
-local worktree for status head checks, including foreign and unpushed branches.
+A unique matching `surface.json` gives a local spec and `--pane LABEL=PANE_ID`.
+Otherwise `pane_watch` explains the GitHub-only spec. Both preserve PR bindings
+and check status against the brief's worktree, even on foreign, unpushed branches.
 Saved statuses are labelled `current`, `stale`, or `unverifiable` against the
 captured `local_branch_head`; an unavailable local head cannot attest a status.
 Watcher arguments bind the conductor's registry path and immutable kickoff
 revision through `--registry` and `--registry-revision`, independent of the tool
 checkout and subsequent registry edits. Watched runs must retain matching active
-pointers with the same registry revision. A terminal PR whose pointer has been
-retired cannot supply that evidence and blocks watcher reconstruction; its
+pointers with the same registry revision. `promote` and `close` retire the
+pointer of the run they end, so an ended run with a bound pull request whose
+branch has no pointer at all is no blocker: its pull request is watched under
+the revision of the other lanes, unless its binding is no whole pull request
+address of its own number in the lane's repository: that one gets no spec. When no watcher command
+is given, because a lane is blocked or no lane names a revision, `unwatched` lists
+every such pull request not seen ended, with the reason; beside a command it
+lists those without a spec. Watch those yourself. A
+run that goes on without its pointer, and an ended run whose branch has a
+pointer that names another run, cannot supply that evidence and
+blocks watcher reconstruction; its
 summary remains available. Different pinned revisions also block a shared watcher.
 A missing run record is
 undispatched only when no dispatch evidence survives; retained lanes, attempt
 records, run files or active pointers make that loss a blocker.
+The fresh run id that `plan-revise.mjs reactivate --run-id` records for a lane
+is undispatched in that sense while nothing names it, although the lane is
+retained: the lane keeps the plan's pull request binding, which is watched
+like that of an ended run, holds its Working slot, and its next step is to
+start that run.
 Missing or ambiguous attempt evidence is reported as a blocker rather than a
 watcher specification. No locks, records, pointers or watcher state are written.
 
@@ -875,17 +886,36 @@ the reason, and takes no other fact with it:
   directive holds, also when the stage has moved on or the round was exhausted.
 - `round_in_progress` (a received round that is not adjudicated, with its number
   of findings), `model` (the implementer named by the agent-run reservation),
-  `pr_state` (open, closed or merged, as the watcher last saw it) and `slot`
-  (`working`, `parked`, `promoted`, `pending-fix` or `ended`; a lane that was
-  reactivated for a fix is `working` again).
+  `pr_state` (open, closed or merged, as the watcher last read it in full) and `slot`
+  (`working`, `parked`, `promoted`, `back-in-draft`, `pending-fix` or `ended`; a
+  lane that was reactivated for a fix is `working` again). `back-in-draft` is a
+  promoted pull request that the watcher read as a draft more than two minutes
+  after the promotion: it waits for a live check, not for a merge.
+- `pane`: stalls, approval prompts and usage limits for this attempt (see
+  `assets/lane-watch.sh`). Each poll checks the exact agent name and bound pane ID.
+  A missing name or changed ID means gone. Failed, skipped, malformed or duplicate listings preserve pane facts until the degrade window ends.
+
+The rollup states `watcher_health`: `healthy` with a heartbeat newer than twice
+the watcher's own interval (at least two minutes), else `stale`; `unknown` when
+the watcher has ended, as it does on every question, block and handoff, or is of
+an older version; missing without a heartbeat or with one later than the
+evaluation instant. A watcher that was killed hard still reads `healthy` until two
+intervals have passed. Its
+`cards` list the conditions that ask for you, most urgent first: a lane that
+reported `blocked`; an open question, or a pane that waits for input; an open P0
+or P1 in a stage at its cap; a passed deadline; a stall; a reached usage limit. A
+stall and a passed deadline need a Working slot, and a lane that waits for an
+answer has no stall beside it. A saved question or block counts
+when it names the current head and stage. A lane whose pull request has ended or
+whose workflow was cancelled has no card, because `next` says what is left.
 
 A pull request the watcher saw end is no longer in flight, and it decides `next`:
 `record-merge` after a merge, `maintainer-decision` after a close without one. A
 fix request the plan still holds is then no `pending-fix` any more, nor is it
 one after the workflow was cancelled. Before a fix, an open reservation is
 reconciled. A parked lane waits (`await-merge-queue`) unless it is the first entry
-of the merge queue and no other lane's pull request is still out of draft, as the
-watcher last saw it or else as a promotion recorded it: then it is its turn
+of the merge queue and no other lane's pull request is still out of draft: read so
+by the watcher in its last full read, or promoted and not `back-in-draft`. Then it is its turn
 (`take-queue-turn`). An open question or a blocked lane comes
 before both.
 
@@ -1235,12 +1265,12 @@ table before their intended sections.
 | `{{harness}}` | Selected implementer's registry harness |
 | `{{effort}}` | Reasoning effort the lane is expected to run at — the value its status line is checked against |
 | `{{codex-model-id}}` | Model id the Codex pane was launched with, or `n/a` for a non-Codex harness |
-| `{{codex-launch-flags}}` | The approval and sandbox policy the Codex pane was launched with. Default: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true`. `--dangerously-bypass-approvals-and-sandbox` is a per-dispatch override, disclosed on the profile line; `n/a` for a non-Codex harness |
+| `{{codex-launch-flags}}` | The approval and sandbox policy the Codex pane was launched with. Default: `-a never -s workspace-write -c sandbox_workspace_write.network_access=true`. `--dangerously-bypass-approvals-and-sandbox` is a per-dispatch override, disclosed on the profile line; `n/a` for a non-Codex harness. A lane in `workspace-write` may not write the git directory of a linked worktree, nor the machine's gate directory: the orchestrator approves the full gate command of the lane's brief for it, as it approves the lane's commit. With `-a never` such a lane can neither commit nor start its gate, so the orchestrator chooses the flags with that in mind |
 | `{{report-path}}` | Nonce-scoped path under the common Git directory, or a path whose worktree exclusion the orchestrator has installed and verified |
 | `{{scratch-dir}}` | Per-lane subdirectory of the scratchpad, for throwaway files only — nothing needed to resume lives there; never the scratchpad root |
 | `{{repo-tier}}` | `light`, `standard`, or `heavy` — resolved by the base template's strongest-signal-wins procedure, never by matching a row's description |
 | `{{gate-bounds-override}}` | Repository's own measured gate bounds, or `None — use the base template's table.` |
-| `{{gate-commands}}` | The repository's actual gate invocations, one per line |
+| `{{gate-commands}}` | The repository's actual gate invocations, one per line, without the full gate: the brief renders that command itself (`{{full-gate-command}}`), and building a brief refuses a `gate_commands` fact that names it |
 | `{{generation}}` | Active pointer generation |
 | `{{active-state-path}}` | `assets/dev-flow-monitor.sh active-path` |
 | `{{conductor-common-dir}}` | Conductor common Git directory containing the validated run record directory |
@@ -1268,8 +1298,9 @@ table before their intended sections.
 | `{{wall-clock-min}}` | Selected rounds policy |
 | `{{deadline}}` | Active `run.json.started_at` plus `wall_clock_min` |
 | `{{full-gate-budget}}` | Resolved `[rounds.*].full_gate_runs` per-issue full-gate ceiling (or `unbounded`) |
-| `{{post-budget-fix-gate}}` | Lighter fix-round gate used where the repository or operator permits it once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
-| `{{max-agent-runs}}` | Selected breadth envelope |
+| `{{full-gate-command}}` | The command the lane starts its own full gate with, built by `lane-brief-values.mjs`: the gate runner of the checkout that provisions the lane and the record directory of the run, complete as printed; a profile that names no full gate gets a sentence that says so |
+| `{{post-budget-fix-gate}}` | Lighter gate of a fix round after a green full gate, once the per-issue full-gate budget is spent (`[gates].round_docs` + targeted tests + `[gates].secret_scan`, with PR CI authoritative) |
+| `{{max-agent-runs}}` | The lane's profile (`breadth.max_agent_runs`) |
 | `{{max-parallel-agents}}` | Selected breadth envelope |
 | `{{max-in-flight}}` | Selected breadth max_in_flight, defaulting to max_parallel_agents for older profiles |
 | `{{strategy}}` | Trusted policy resolution |
@@ -1532,6 +1563,9 @@ Once those checks pass:
    or `base-move --done <n>` when recomputing after the merge. Use the common
    revision arguments and validated writer from § Planning; retain run records
    and lane reports in the common Git directory. Report any incomplete step.
+   Post that teardown report as the orchestrator's own message, beside the
+   next status board and never inside it: `dev-flow-monitor.sh resume` omits
+   a retired lane, so the board has no row that could carry it.
 
 Tab/pane closure, process termination, worktree removal, and branch deletion
 are separate operations with separately checked preconditions and authority.
@@ -1587,7 +1621,7 @@ always the tab/pane ID recorded when the orchestrator created the surface.
 | Delete a stale local branch, or unset a stale upstream | The remote branch is gone (live read) and, for a deletion, `assets/delete-merged-branch.sh` accepts it: the local tip is the merged PR's head or an ancestor of it; local only |
 | Add or remove `parked`, `blocked`, `merge-ready`, `stage:integration` | Its condition changed; the label transition table decides which; a `blocked` label links its reason; route `review-entry`, `review-clear`, `fix-round`, `park`, `unpark`, `promote`, `unpromote`, `block`, `unblock`, `resume` and `close` through `track-work/assets/lifecycle-labels.sh` without `--record-file`; `claim` restoration stays with `/claim` and `plan-revise.mjs reactivate` (see the paragraph that coordinates these labels) |
 | Reply in review threads with the adjudication; resolve settled threads | The finding is adjudicated and the reply carries the evidence; resolve only a thread the reviewer acknowledged or the agent answered last |
-| Re-run a CI job once | Flake policy: the failing file is untouched by the PR; record the re-run; the second sighting is filed, never re-run |
+| Re-run a CI job once | Only under the CI failure check and workflow safety check in `integrate` |
 | Post a Codex or Greptile trigger comment; post the stage ledger | The `/integrate` cadence calls for it on the current head |
 | Record a fence expansion | The file is inside the lane's repository and issue scope and no other live fence overlaps (§ File-scope fences) |
 | Release the slate lock | Every slate issue is `done` |
@@ -1772,6 +1806,9 @@ for workspace, tab, pane, and agent primitives:
    `<git-common-dir>/dev-flow-v2/slates/<slate-id>/orchestrator/<run-id>/<attempt-nonce>/`,
    confirm prompt delivery (`--wait --until working`), and begin supervision
    (`assets/lane-watch.sh` / `assets/settle-wait.sh`).
+   Before watching any launch or relaunch, including foreign repos, write `surface.json` there in the conductor with
+   `slate`, `run_id`, `nonce`, `lane`, `branch`, `repo` (owner/repo) and the actual
+   `agent` from `.name` and `workspace`, `tab`, `pane` IDs from `herdr agent list`.
 2. **Tabs, panes, and limits:** One named Herdr tab per local PR-owning lane
    is the default; use a pane split for side-by-side helper jobs or
    operator-requested layout overrides, and never create a persistent tab for a
@@ -1872,7 +1909,7 @@ lane is planned, fenced and claimed like any other.
 
 ## Persistent supervision
 
-Watching is the standing mode, not a one-shot step.
+Arm the watcher with the command `resume` prints.
 Consume the watcher's output unfiltered; never hide events for a lane still in
 the current plan, including an idle handed-off lane. No noise reduction is
 shipped.
@@ -1908,7 +1945,7 @@ iteration limit. For an early harness monitor-stop (Claude Code: `TaskStop` on
 that monitor's task), follow the process-ending convention above.
 Pass the watcher the latest `{{deadline}}` among the slate's live lanes, never the earliest: `lane-watch.sh` takes one deadline, so the earliest would stop supervising every later lane and make each re-arm exit at once. A lane past its own deadline is capped by the dispatch-time clock check below, not by the watcher, and its spec leaves the watcher only if it has no open delivery PR. Keep both session and PR observation for retained lanes past that deadline.
 A `WALLCLOCK run: deadline <deadline> reached` event caps implementation time, not supervision of lanes with open delivery PRs: record their capped transitions and render their blockers before re-arming timed lanes with a later deadline. PR-only specs are re-armed regardless of that deadline until `PR-MERGED`, `PR-CLOSED`, or `PR-UNREADABLE`; an exit with outstanding active PR-only specs is an expiry to re-arm. `WATCH-COMPLETE run: no active specs` confirms that none remain. PR-only polling uses `--pr-interval-seconds` (default 300 seconds); timed lanes retain the fast cadence. `RATE-LIMITED github: until=<epoch>` pauses GitHub reads for the primary reset or secondary retry interval while local supervision continues. `PR-UNREADABLE <spec>: #<number> reason=<reason>` retires only that PR-only spec after six consecutive polls return definitive identity/access failures (NOT_FOUND, HTTP 404, or Could not resolve to a PullRequest or Repository). Temporary 5xx, timeout and transport failures stay degraded and keep polling at the PR-only cadence; they never retire a PR-only spec. A timed spec whose degradation window is exhausted keeps its existing `lane-watch: <label>` diagnostic and retires for the current process only. Other active specs keep polling; if none remain active, the watcher exits 1. The next re-arm with the same state file reads that timed spec again and resumes supervision once the read heals; a still-failing read retires it again in that process. Surface stderr on exit 1 and re-arm only after the failing read is reconciled. An exhausted shared Herdr-list episode retires the affected local specs for that process; other specs continue. Reconcile a `PR-UNREADABLE` spec’s access or identity before explicitly starting a new watch state. This event is never readiness.
-
+After the degradation window, Herdr failures retire only unbound local specs while `--pane` lanes keep watching GitHub and retrying the failed read.
 Harness monitor primitives may run their command under a non-Bash shell, so
 always invoke the file as
 `bash <skill-dir>/assets/lane-watch.sh --state-file <git-common-dir>/dev-flow-v2/slates/<slate>/lane-watch.state --registry
@@ -1959,8 +1996,7 @@ The watcher also emits these supervision events:
   changes reset the timer; a terminal report or pane sentinel suppresses it.
 - `OBSERVATION-DEGRADED <lane>: <detail>` fires once per failure episode when a
   Herdr or `gh` read fails (`herdr` names the shared agent-list read). A failed
-  read is never absence or health: investigate the endpoint, and expect the
-  affected timed specs to retire for this process if it keeps failing.
+  read proves neither absence nor health. Investigate `OBSERVATION-DEGRADED <agent>: no usable listing for <N>m` at listing expiry.
 - `HEARTBEAT <lane>: state=<state> age=<seconds>s pr=<state>; ...` summarizes
   every lane after `--heartbeat-minutes` (default 15), including cloud lanes.
   Cloud age measures branch/PR changes; unavailable local progress has age
@@ -2041,7 +2077,14 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
 ```
 
 - **Cadence and triggers.** Post the rendered board at least once per resolved
-  cadence interval and at every lane state change.
+  cadence interval and at every lane state change. Between lane events only the
+  watcher's `HEARTBEAT` wakes the orchestrator, so the cadence is met only
+  where the heartbeat is no longer than it: when the cadence is shorter than
+  the watcher's `--heartbeat-minutes` (default 15), arm the watcher with a
+  heartbeat interval equal to the cadence, or schedule the session's own
+  wakeup at the cadence. A bounded watcher pass hands its events over only
+  when it ends, so there the cadence holds only if the pass is no longer than
+  the cadence either. `lane-watch.sh` itself does not read the cadence.
 - **Session defaults.** Read the cadence interval from the resolved session
   defaults in policy when present (`status_board_cadence_minutes`); fall back
   to `30` minutes when the session-defaults table is absent.
@@ -2051,24 +2094,39 @@ node <orchestrate-skill-dir>/assets/status-board.mjs \
   itself. Where the projection reports a fact as missing, stale, or in
   conflict, or requires a live check, the board prints `unknown` or names the
   live check rather than a default.
-- **Fixed layout.** The renderer always emits four parts in this fixed order:
+- **Fixed layout.** The renderer emits these parts in this fixed order, the third only
+  when a lane has a card:
   1. Slate bar (code-fenced plain characters, no emoji): slate id,
      `done`-of-total bar (never `merged`), working lanes and in-flight issues
-     against the plan caps, elapsed time, and the slate's charged Codex cycles.
+     against the plan caps, elapsed time, the slate's charged Codex cycles, and
+     watcher health, heartbeat age and `pane not watched`. `stale` or `unknown`
+     means that no stall, pane prompt or usage limit can be shown, which Needs you
+     says as well while a lane works: re-arm the watcher.
   2. Lane table (nine fixed columns: `Lane`, `Model`, `Stage`, `Track`, `PR`,
      `CI`, `Review`, `Findings`, `Next`). `CI` and `Review` hold for the newest
      head the records know, not a live read: `stale` means a newer head is known,
      `unknown` that the projection reports the fact missing. `Findings` counts the
      open ones and adds `N undecided` for a received round without an adjudication.
      `Stage` carries the round or cycles against the cap where the projection states it;
-     `Track` draws stage progress from the lane's actual stage list using `●`,
-     `◉`, and `○` (never a percentage); `Next` comes from the projection's next
-     action.
-  3. Links — the full URL of every pull request and issue the board prints,
+     `Track` draws the six stages the projection states for the lane, one
+     character each (never a percentage): `●` entered and left, `◉` current,
+     `○` still to come, and a plain en dash `–` for a stage that was skipped
+     (its cap is 0, a directive ended it, or a later stage was entered without
+     it). An ended run has no `◉`; `Next` comes from the projection's next
+     action, or for a lane with a card from its most urgent condition.
+  3. Attention cards — one drawn box for each lane in the projection's `cards`, each in
+     its own fenced block of plain characters, most urgent first. The title names every
+     condition, the issue and the model; the body states each condition with the
+     threshold that tripped it, and the whole reason or question; `next:` is what you
+     do, the same step as in the lane's `Next` cell. The colour comes from the fence's
+     language and says no more than the title: red for blocked, open at cap and past
+     deadline, cyan for a question, grey for stalled and usage paused.
+  4. Links — the full URL of every pull request and issue the board prints,
      including any reference inside a title or summary.
-  4. Needs you — always last, always present (`Needs you: none` when nothing is
-     waiting). Never tells the operator to merge: a promoted pull request is
-     listed as promoted, with its URL, for a live check.
+  5. Needs you — always last, always present (`Needs you: none` when nothing is
+     waiting). A lane with a card has one line that points to it with the URL; what
+     the card says is not repeated. Never tells the operator to merge: a promoted pull request
+     is listed as promoted, with its URL, for a live check.
 - **Glyph placement.** In the board and in every other status you post, glyphs
   appear only in Markdown table cells and at the end of a line; any aligned
   fixed-width block is wrapped in a code fence and uses plain characters only.
@@ -2212,6 +2270,7 @@ the issue or any delivery PR) and fires `unpromote` on gate failures;
 promoted PR; and `claim/assets/claim-transaction.sh --approve-review-pullback`
 fires `fix-round`.
 
+Before any re-run, apply the CI failure check in `integrate`.
 For a failure in a file the PR does not touch, permit one recorded re-run.
 On the second sighting, file and fix the flake; never re-run it again. Follow
 [AGENTS.md § Flake policy](https://github.com/evanharmon1/harmon-devkit/blob/main/AGENTS.md#flake-policy)
@@ -2221,16 +2280,28 @@ The record names the PR, head, run and job IDs and the failing test.
 A resumed session reads that record before re-running so it cannot spend the
 allowance again.
 
-Bound parallel implementers by `[breadth]` and strategy and heavy local stages
-by host capacity. When resolved, `[gates].max_concurrent_full_gates` sets a
-per-slate concurrency ceiling on full gate runs (default unbounded beyond
-`max_parallel_agents`) and `[rounds.*].full_gate_runs` sets a per-issue
-full-gate budget (default unbounded so repositories that set neither key keep
-today's behavior). Where lane profiles in one slate record different values for
-`[gates].max_concurrent_full_gates`, the orchestrator follows the lowest. Both
-values are resolved policy the orchestrator follows (no separate admission
-command or push-gate enforcement is assumed here). A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
-indeterminate when the budget is spent, report the lane as blocked and escalate —
+Bound parallel implementers by `[breadth]` and strategy. Heavy gates are
+bounded by the gate runner, which every heavy gate starts through
+(`dev-flow-support/SKILL.md` § "Starting a gate": the command, who runs it,
+and what each ending means). When resolved, `[gates].max_concurrent_full_gates`
+sets a per-slate ceiling on full gates running at once (default unbounded) and
+`[rounds.*].full_gate_runs` sets a per-issue budget of full gate runs (default
+unbounded, so a repository that sets neither key only gains the runner). The
+orchestrator sets both and starts no lane's gate: the lane's brief carries the
+finished command, and the lane runs it itself. The runner reads the budget
+from the record of the lane's run and the ceiling from the slate's plan. Where
+lane profiles in one slate record different values for
+`[gates].max_concurrent_full_gates`, the lowest applies to every lane of the
+slate. The orchestrator reads the state of a run's issue with
+`gate-runner.mjs status --record <record directory>`, and after the
+operator's decision sets an expired hold aside with
+`gate-runner.mjs reopen --record <record directory>`.
+`review/assets/push-fix-round.sh` passes the run's record to its broker by
+itself and follows the gate of a fix round (same section). Its `--spent-budget-permission`
+is only for a merge base whose broker still asks for the operator's words. When the operator
+allows one more full gate over a spent budget, the orchestrator passes those
+words on to the lane, which starts the gate with them. A spent budget is a ceiling on work and never a verdict: if the full gate last ran red or
+left no result when the budget is spent, report the lane as blocked and escalate —
 never as passing. Pass operator values to `devflow-policy.mjs resolve` as
 `--full-gate-runs <n>` and `--max-concurrent-full-gates <n>`. An operator value
 supplied when resolving the lane's policy is recorded in the slate plan and

@@ -72,11 +72,15 @@ per-file mutex and takes no slate lock.
 | `assets/lib/stage-outcome.mjs` | stage primitives | Maps documented primitive exit codes to immutable `stage-outcome.v1` results and projects outcomes to lane-status states. |
 | `assets/validate-result-schemas.mjs` | review, integrate, orchestrate | Schema-check one brief, lane-status, result, adjudication, run, plan, or stage-outcome document, plus the receipt checks a raw schema cannot express. A strict integrator receipt supplies the retained run record; non-null Codex cycles also require checker state and checkout for live authentication, while a null cycle is checked against the retained policy without placeholder checker inputs. A required-Codex terminal CI failure remains a blocked diagnostic, not a completed immutable receipt. |
 | `assets/run-record.mjs` | orchestrate | The run-record writer: stage transitions, interventions (including `--kind prompt --decision approved\|denied --command TEXT [--answered-by orchestrator\|human]`, and a stable ruling snapshot and SHA-256), `integration-review-capture` and `settle-retained-review` (narrow owner recovery settling an unreceipted single-attempt clean terminal Codex cycle as spent history only on a current live lane/pointer after head movement, #1928), PR bindings, immutable role-pass receipts (including authenticated integrator evidence), the promotion record (written by whichever session owns integration and decides promotion), and `close` (outcome plus archiving the run's orchestrator files), each through candidate → `validate-result-schemas.mjs run` → rename → readback; `promote` and `close` retire the matching active pointer after validated readback, and `prune` inspects or removes valid terminal pointers; `dev-flow-monitor.sh cancel` records an operator-confirmed absent action on an ended run; also the slate lock both writers take, with audited operator recovery through `lock release --force --reason`, and the shared `resolveEvidenceDestination` helper that binds issue-evidence destinations from canonical `run-<issue>-<name>` IDs or the latest validated owner plan's single matching current/retained lane. |
+| `assets/stage-review.sh` | review, implement | Dispatch a stage’s selected finders. Check for the repository’s Codex runner before starting any finder that shares a stage with it. |
+| `assets/finder-review.sh` | review, implement | Run a local CLI or agent finder with the resolved model and review scope. Its libraries and instructions under `assets/lib/` match the copies used by DevKit’s Codex runner in `scripts/lib/`. |
 | `../review/assets/record-pass.sh` | review (owning orchestrator) | Chain role-envelope validation, pass receipt, stage ledger, verification-only exit, orchestrator-supplied adjudication and computed exit; forward the owner token to each shared-writer call without persisting it. |
 | `assets/advance-to-integration.sh` → `assets/advance-to-integration.mjs` | orchestrate, review (stage owner) | Chain a converged confidence stage into integration entry in one resumable command: re-run the exit engine on the captured head and require `action: advance` for it, transition to security, run the run policy's `pre_pr` gate (only exit 0 passes), adopt or publish the draft PR and verify `headRefOid` and `isDraft`, transition to integration, then `bind-pr`. It requests no review: its `stage-outcome.v1` result names `drive-codex-cycle.sh` in the `review_trigger` order, or no cycle when `codexRequired` is false. Its header documents usage, exits and resume rules. Every asset it loads resolves beside the copy that runs, so the copy that runs must itself be trusted — the owner's default-branch checkout, or a materialized merge-base copy — with `--repo-root` at the lane worktree, per `AGENTS.md` § Rigor and Strategy. |
 | `assets/plan-revise.mjs` | orchestrate | Write held-lock `genesis`, `add-issue` with lock-scope widening and resolved lane profile, dated `expand`, and `release`/`done` retirement decisions through candidate → validate → rename → canonical readback; compute intersections and refuse unresolved glob-aware collisions while preserving original fences. `base-move` retains its mechanical-only contract. Exports shared fence coverage helpers for lane provisioning. `bind-pr` (`--issue N --pr N`) records the delivery `issue.pr` binding on a live pre-handoff lane without changing `issue.verdict`, releasing the Working slot, or releasing the active claim. `handoff` (`--issue N --pr N --check-result FILE`) validates current passing handoff-check gate evidence (`status: "pass"`, `condition: "ready"\|"promoted"`, 40-hex `head`, `fingerprint`) against the live `OPEN` PR `headRefOid`, releases the branch's claim via `release-claim.sh` under the canonical `{repo, issue, branch}` key shared with `lifecycle-labels.sh` (`park`, `promote`, `close`), verifies both the issue and delivery PR have no surviving `claim:*`/`agent:*` markers, records `handed-off`, releases the Working slot, and retains the lane/profile for fix rounds while keeping its wave for prerequisite ordering, keeping overlaps and merge dependencies. The session stays idle until lane teardown after merge; `fix-request` and `reactivate` accept both retained handed-off lanes (admitting against Working capacity and restoring the claim) and live lanes with bound draft PRs (keeping the active claim and Working slot). Predecessors combine `merge_dependency` and `blocked_by` edges. Handed-off issues (never unhanded bound drafts) append to the tail of optional `merge_queue` once predecessors are done or queued, or wait unqueued while a predecessor is live and unqueued; `wave-release` likewise requires `done` or `handed-off` (bound PR). `handoff`, `done` and `release` also append waiting handed-off successors in dependency order, preserving the existing queue order. `queue-order --input FILE` takes `{ "issues": [N, ...] }`, a complete permutation of queued issues with PR bindings preserved; candidate validation refuses dependency inversions. `done` removes a handed-off issue from the queue and drops its overlaps. `base-move` ignores handed-off candidate paths; `--done N` removes merged queue entries and queues newly eligible handoffs. Otherwise it preserves the queue. |
 | `assets/render-dev-flow.sh` → `assets/render-dev-flow.mjs` | review, integrate, retro | Render a run record into its PR-body and comment projections. |
 | `assets/dev-flow-exit.sh` → `assets/dev-flow-exit.mjs` | review, retro | Compute a confidence stage's exit verdict from the run record. |
+| `assets/gate-runner.mjs` | whoever starts a heavy gate: lanes, implement, integrate, the round-push broker, standardize-repo's `verify-applied.sh` (§ "Starting a gate") | `run <gate>` waits until the machine has the gate's estimated or measured memory and its class's cores, takes a slot, runs `task <gate>` and ends the way the gate did; `status [--json]` reports reserved or best-effort mode for the orchestrator's announcement. Slots are kernel file locks, so a dead owner's slot frees itself. With `--record <record directory>` it counts the full gate for the issue of that run and holds the slate's ceiling; `status --record` reports the attempts and `reopen --record` sets an expired hold aside. Operating note: `docs/guides/gate-runner.md` in harmon-devkit. |
+| `assets/lib/gate-ledger.mjs` | `gate-runner.mjs` | The write-once attempt files of an issue's full gates, under `<git-common-dir>/dev-flow-v2/gate-attempts/<owner>/<repository>/<number>/`: a history, never read for concurrency. |
 | `assets/lib/toml-lite.mjs` | the readers above | Restricted TOML parser. |
 | `assets/lib/merge-base-policy.sh` | step 0 below, integrate | Decide the governing merge-base argument for a reader run directly: `--merge-base-policy <file>` when the merge base has `.devflow.toml`, `--merge-base-policy-absent` when it has none but the branch adds one (and only for a reader that supports the flag), neither flag when no side has a policy; indeterminate otherwise. A governing file itself. |
 | `assets/lib/json-schema-subset.mjs` | the validators above | Hand-rolled JSON Schema subset validator. |
@@ -89,6 +93,129 @@ per-file mutex and takes no slate lock.
 The tests for these assets live beside them (`assets/test-*.sh`) and are wired
 into harmon-devkit's `task verify` through root Taskfile targets that call the
 asset paths.
+
+## Starting a gate
+
+This section is the one place that says how a heavy gate starts. The other
+skills, the briefs and the agent files point here.
+
+**A heavy gate starts through the gate runner, never with `task` directly.**
+A repository's heavy gate is its full gate: the definition-of-done gate that
+`.devflow.toml` names as `[gates].round_code` (`verify` in a repository built
+from harmon-init), and any other gate its cost table calls heavy. Whoever is
+about to start one runs this, from the worktree whose change the gate checks:
+
+```sh
+node <support-dir>/gate-runner.mjs run <gate>
+```
+
+`<support-dir>` is this skill's `assets` directory (§ "Calling it from another
+skill"). The runner waits until the machine has room, runs `task <gate>` and
+ends with the gate's own exit status. A light gate, such as the lint gate or
+the secret scan, starts with `task` as before. Where this skill is not vendored
+with the runner, `task <gate>` is still how a gate starts.
+
+The runner sets `TASK_CONCURRENCY` and `DEVFLOW_GATE_WORKERS` for the gate.
+It uses the class's cores, capped by the machine's known cores and any
+smaller positive whole `TASK_CONCURRENCY` the caller set. Nested gates inherit
+both values. When `DEVFLOW_GATE_WORKERS` is set, a test runner with its own
+pool uses the smaller of its own worker count and `DEVFLOW_GATE_WORKERS`.
+
+**Inside a run the full gate is counted, and the runner is told one thing: the
+record directory of the run.**
+
+```sh
+node <runner> run <gate> --record <record directory>
+```
+
+The runner reads the rest. From the record: the full gate, the run's budget of
+full gate runs, the branch and the slate. From the slate's plan: the issue the
+attempts are counted for, and the slate's ceiling of full gates at once. It
+writes the attempts of the issue beside the runs. `<runner>` is the gate runner
+that your brief names; in a session without a brief it is `gate-runner.mjs` of
+the skills that the session runs from. It refuses another gate than
+the record's full gate, a checkout that is not on the run's branch, and a
+record or a plan whose shape it does not know. The command is the same
+whichever of the two values is set, the budget or the ceiling: a value that is
+not set bounds nothing. Outside a run nothing is counted: the first command is
+the whole of it.
+
+**In an orchestrated slate the lane starts its own full gate, with the command
+in its brief.** `lane-brief-values.mjs` writes the finished command into the
+brief: the runner of the checkout that provisioned the lane, and the record
+directory. The lane runs it as printed, in its own worktree, on a committed and
+clean tree. No step needs the slate owner's token. The runner writes the
+attempt into the git directory and takes its slot in the machine's gate
+directory: a lane in a sandbox that may not write those two asks for the
+approval to run exactly this command outside the sandbox, as it does for a
+commit, and takes no other route. Where it cannot write, the runner says so
+with 125, and nothing is spent.
+
+From the start of the command until the runner has ended, the lane changes
+nothing in the tree: not while the runner waits for room, and not while the
+gate runs. It polls the log.
+**The runner's last line says how a counted run ended, and `status` says it
+again at any time.** Read those, not the number alone:
+
+| The runner ends with | It means | The lane |
+|---|---|---|
+| 0 | The gate passed, and the attempt the runner wrote down reads as green: the record's full gate, on one clean commit that did not move from the call to the end, with no stop signal sent on to it. | Goes on. |
+| another status of the gate | The gate ran and failed. The attempt is spent. | Fixes the cause, then starts the gate again. With budget left it runs. Without, the runner refuses it: see the row of the refusals, "125, with any other `gate-runner:` line". |
+| 124, with a `gate-runner:` line | The hold ran out before the gate was admitted. The gate did not start, and no attempt is spent. | Reports BLOCKED with that line. |
+| 125, with a `gate-runner:` line that says the attempt is unknown | The gate ran and ended 0, but its attempt does not read as green: a file was written or a commit was made while the gate ran, a stop signal was sent on, or the result could not be written down. The attempt is spent. | Reports BLOCKED with that line. Whether a further gate may start is in the row of the refusals, "125, with any other `gate-runner:` line". |
+| 125, with a `gate-runner:` line that says an attempt is running | The gate did not start, and nothing was spent: one issue has one full gate at a time. | Does not report BLOCKED for this. A lane that was resumed while its own gate still runs polls `status` until that attempt has ended, and reads how it ended. |
+| 125, with any other `gate-runner:` line | The gate did not start: the budget is spent, another runner took the attempt, the checkout is not on the run's branch, the tree is not clean, the checkout changed while the gate waited, an attempt file is damaged, or the command is wrong. The line says which. A gate that is refused for its checkout spends nothing: commit, leave the tree alone, and start it again. It keeps the deadline of its hold, if it had one, so start it again soon. | Reports BLOCKED with that line, unless the line says that nothing was spent and the cause is the lane's own to put right. After a spent budget with a green last gate, the gate of a fix round, below, applies instead. After a spent budget with a red or unknown last gate, only the operator's word gives one more attempt. |
+
+**The way out of a spent budget is the operator's word for one more attempt.**
+No record is edited and no command raises a budget. When the orchestrator
+passes on the operator's instruction in words, the lane starts the gate once
+more with those words:
+
+```sh
+node <runner> run <gate> --record <record directory> --spent-budget-permission '<the operator's instruction>'
+```
+
+The runner accepts it only when the budget is spent and no attempt is running.
+The attempt's start file keeps the words, `status` shows them, and the count
+goes on: the attempt after that one needs the operator's word again.
+
+The orchestrator has two commands, and neither starts a gate:
+
+- `node <support-dir>/gate-runner.mjs status --record <record directory>`
+  reads the attempts of the run's issue: how many, how the last one ended, an
+  open or expired hold with its deadline, and whether a request would be
+  admitted, held or refused. Anyone may run it, from any checkout.
+- `node <support-dir>/gate-runner.mjs reopen --record <record directory>`
+  sets an expired hold aside, so that the next request starts a new one. The
+  orchestrator runs it, after the operator's decision.
+
+**The gate of a fix round** is stated here and nowhere else. It is what a code
+push owes when the full gate has run before, beside the secret scan that every
+push owes, and on a clean tree. (A change that is documentation as a whole owes
+`[gates].round_docs`, whatever the budget.)
+
+- While full-gate budget is left, or none is set: the full gate, as above.
+- Once the budget is spent and the last full gate was green on a commit of this
+  change: `[gates].round_docs` and the targeted tests of the fix. This holds only
+  where `round_docs` names another target than `round_code`, the push carries no
+  merge made after that full gate (one the remote branch has does not count),
+  required CI will run the full gate on the pull request's head (not on a fork
+  whose jobs are skipped), and the pull request body names the commit of the last
+  full gate and what changed since.
+- In any other case: stop and ask the operator.
+
+A push through `review/assets/push-fix-round.sh` follows this rule by itself. Its
+broker runs the full gate or `round_docs`, the targeted tests that the push names
+with `--fix-test`, and the secret scan. The fixer names the narrowest target that
+shows the fix and does not run it once more by hand right before the push. The
+broker cannot tell whether that target tests the fix; that, required CI and the
+pull request body stay with whoever pushes. A merge base whose broker does not know
+`--fix-test` is refused: bring the branch up to date, or run the tests yourself and
+push without the option. Where the broker refuses, it names the way out.
+
+The rules of the runner itself (the attempt files, the deadline of a hold, the
+slots, and the way out when a file is damaged) are in harmon-devkit's
+[gate runner guide](https://github.com/evanharmon1/harmon-devkit/blob/main/docs/guides/gate-runner.md).
 
 ## Human workflow directives
 
@@ -230,11 +357,13 @@ promotion.
 
 `/orchestrate` and `/implement` resolve the implementer tier from the issue,
 not only from `.devflow.toml`, and both follow this one procedure. The reader
-owns the order (operator tier instruction > pinned Tier > `rigor:*` and
-`tier:<role>:*` > derived Tier > `default_rigor`, ADR 2026-09-30 D5); the
-skill owns reading the issue and reconciling its labels, which
-`assets/tier-inputs.mjs` does so both skills do it identically. An
-unqualified `tier:<value>` label is not a role override: it is the issue's
+owns the order (operator tier instruction > pinned Tier >
+`tier:implementer:*` label > derived Tier > the resolved rigor's profile, ADR
+2026-09-30 D5 as amended by harmon-init's ADR 2026-12-26). Choosing a rigor
+never displaces the derived Tier; to set the implementer's tier, give a tier
+instruction or pin the Tier. The skill owns reading the issue and reconciling
+its labels, which `assets/tier-inputs.mjs` does so both skills do it
+identically. An unqualified `tier:<value>` label is not a role override: it is the issue's
 stored Tier, a cache of the derived Tier, or the pinned Tier when
 `tier:pinned` is also present. The Tier is a label on every owner type.
 
@@ -513,8 +642,8 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    - `tier:pinned` with more than one unqualified `tier:<value>` is an
      ambiguous pin. No pinned Tier is passed, a `pin-ambiguous` warning names
      every value, and the pin rung is dropped: resolution continues through
-     the remaining rungs (a `tier:implementer:*` label or a chosen rigor can
-     still decide; otherwise the derived Tier, then the default).
+     the remaining rungs (a `tier:implementer:*` label can still decide;
+     otherwise the derived Tier, then the resolved rigor's profile).
    - Two `tier:<role>:*` values for one role resolve to the stronger on
      `tier_order`, and two `rigor:*` labels to the stronger on `rigor_order`;
      either conflict is disclosed.
@@ -543,8 +672,10 @@ stored Tier, a cache of the derived Tier, or the pinned Tier when
    so only the translation knows which it was. Use the same two fields for
    the profile announcement. Then: the implementer tier and its **source** (`pinned`, `rigor`,
    `derived`, `default`, or `operator`); every off-profile role tier; every
-   companion a pin leaves below the implementer, named a **pin-caused
-   invariant break** (disclosed, never corrected); every valid `tier:<role>:*`
+   companion left below the implementer, named a **pin-caused
+   invariant break** where a pin set the implementer, and an **invariant
+   break** with the implementer's source otherwise (disclosed, never
+   corrected); every valid `tier:<role>:*`
    label a stronger rung overrode; every one the reader rejected (a retired
    or off-ladder value), named once, as rejected, with the reader's reason;
    and every other warning. Carry those lines into
@@ -566,10 +697,7 @@ the resolution depends on which rung decides:
 - **When a stronger rung decides**, that rung applies and the reader exits 0,
   still reporting `issue_tier` indeterminate. Do not stop such a run.
 
-**This applies to harmon-devkit itself today**: its own `.devflow.toml` is
-the harmon-init `v4.45.0` template, which predates `[tier.matrix]`. A
-classified issue here takes the derived-rung exit 3 until a `copier update`
-to the harmon-init release carrying harmon-init#1475. A repository with **no** `.devflow.toml` at all takes the
+A repository with **no** `.devflow.toml` at all takes the
 built-in fallback. There the **derived** Tier is recorded but not applied
 (`issue_tier.status` is `inert`), while a pin, a `tier:<role>:*` label and an
 operator tier still apply. That is the conformance corpus's
@@ -798,7 +926,8 @@ through `--finder-overrides <file>` and `--run-id <run-id>` (library:
 "finders": [{ "id": "claude", "budget": 1, "rounds": 1, "gates": false }] }`.
 The reader checks the instruction's `run_id` against the run ID the caller passes. Integration IDs
 configured by the repository or added with `--add-finder` may be overridden;
-additions resolve before overrides. Omitted fields inherit;
+additions resolve before overrides. The reader rejects an override that makes
+an actor listed in `expected_activity.notices` a gating reviewer. Omitted fields inherit;
 nested `rounds` and `completion` tables replace the whole field. The resolver
 retains the instruction and its `instruction_sha256` as `finder_overrides`,
 and the repository settings as `finder_repository`. `validateResolvedPolicy`

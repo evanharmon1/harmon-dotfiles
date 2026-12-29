@@ -38,7 +38,8 @@
 # precondition; promote.sh is the only promotion path.
 # `fingerprint` recomputes the same five-surface content fingerprint with no
 # gate attached — it is the post-promotion read the caller compares against
-# `check`'s value.
+# `check`'s value. `--status-rules JSON`, the `status_rules` of that verdict,
+# makes it use the same list and read none (harmon-devkit#1787).
 #
 # Exit codes:
 #   0  pass — every condition held; fingerprint and cycle_evidence are on stdout
@@ -78,6 +79,7 @@
 #   codex-asset-freshness-unknown, finder-asset-freshness-unknown,
 #   merge-state-stale,
 #   integration-exit-indeterminate, integration-record-unbound,
+#   policy-disclosure-unproven,
 #   checker-fast-path-unavailable, usage                     (indeterminate)
 #
 # A pass's cycle_evidence names the evidence kind (integrator-result or
@@ -181,7 +183,7 @@ Usage:
       [--integrator-result FILE] [--codex-recheck STATE_FILE] [--codex-repo-dir DIR]
       [--allow-edited-root ID]...
   readiness-gate.sh checks --repo OWNER/REPO --pr N --head SHA
-  readiness-gate.sh fingerprint --repo OWNER/REPO --pr N
+  readiness-gate.sh fingerprint --repo OWNER/REPO --pr N [--promotion-activity FILE]
   readiness-gate.sh behind --repo OWNER/REPO --pr N
 
 The checks command never authorizes promotion. It classifies
@@ -203,7 +205,7 @@ STATE_FILE, or both. Without an integrator result, the checker must return
 terminal-clean for this repo/PR/head and active run; its cycle spend is checked
 against the resolved caps and the pass verdict names that state as evidence.
 Checker-only is a clean-run fast path: no integrator pass or integration
-adjudication, only Codex bodies or exact review triggers on top-level/review surfaces,
+adjudication, only Codex bodies, exact review triggers or exact notices declared by the run's own policy on top-level comments and reviews,
 record policy.json resolving integration finders to codex-cloud alone, and
 exactly one clean charged checker cycle, zero exempt cycles and no settlements,
 and no inline review
@@ -338,10 +340,11 @@ codex_recheck_state=
 # becoming unprovable.
 codex_repo_dir=.
 allowed_edited_roots='[]'
+status_rules_arg= promotion_activity= activity_fields='{}'
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-    --repo | --pr | --head | --record | --integrator-result | --integration-cap | --integration-exempt-cap | --remediation-cap | --codex-recheck | --codex-repo-dir | --allow-edited-root)
+    --repo | --pr | --head | --record | --integrator-result | --integration-cap | --integration-exempt-cap | --remediation-cap | --codex-recheck | --codex-repo-dir | --allow-edited-root | --status-rules | --promotion-activity)
         [ "$#" -ge 2 ] || usage
         case "$1" in
         --repo) repo=$2 ;;
@@ -354,6 +357,10 @@ while [ "$#" -gt 0 ]; do
         --remediation-cap) remediation_cap=$2 ;;
         --codex-recheck) codex_recheck_state=$2 ;;
         --codex-repo-dir) codex_repo_dir=$2 ;;
+        --promotion-activity | --status-rules)
+            [ "$command_name" = fingerprint ] && [ -n "$2" ] || usage
+            if [ "$1" = --status-rules ]; then status_rules_arg=$2; else promotion_activity=$2; fi
+            ;;
         --allow-edited-root)
             grep -Eq '^[1-9][0-9]*$' <<<"$2" ||
                 die "--allow-edited-root must be a thread root comment ID"
@@ -818,6 +825,8 @@ fetch_fingerprint_surfaces() {
         fp_pr="$(normalize_body_field <<<"$fp_pr")" ||
             indeterminate malformed-data "PR object carries an invalid body"
     fi
+    # Before the comments, so the list is never newer than what it filters.
+    [ -n "$status_rules" ] || load_status_rules
     fp_reviews="$(run_gh api --paginate --slurp repos/"$repo"/pulls/"$pr"/reviews)" ||
         indeterminate fetch-failed "cannot fetch PR reviews"
     fp_top="$(run_gh api --paginate --slurp repos/"$repo"/issues/"$pr"/comments)" ||
@@ -842,6 +851,52 @@ fetch_review_threads() {
         indeterminate fetch-failed "cannot fetch review-thread resolution"
 }
 
+# Declared bot status spans (harmon-devkit#1787), read once from the registry at
+# the PR's base commit, so the change under review cannot declare its own.
+# Anything short of a well-formed list leaves every comment counted in full.
+comment_activity="$script_dir/comment-activity.jq"
+status_rules=
+
+# The usable entries of one registry document on stdin, or `null`.
+usable_status_rules() {
+    jq -s -c --arg job rules --argjson rules '[]' -f "$comment_activity" 2>/dev/null
+}
+
+load_status_rules() {
+    local base reply loaded=
+    status_rules='[]'
+    base="$(jq -r '.base.sha // empty' <<<"$fp_pr")" && valid_sha "$base" || return 0
+    # Standard output alone: a hint or a debug line must not reach the decoder.
+    if reply="$(run_gh api "repos/$repo/contents/agent-registry.json?ref=$base" --jq .content 2>/dev/null)"; then
+        loaded="$(base64 -d <<<"$reply" 2>/dev/null | usable_status_rules)" || loaded=
+    elif jq -e -s '.[0].status == "404"' <<<"$reply" >/dev/null 2>&1; then
+        # A repository without the file declares nothing: nothing to report.
+        return 0
+    fi
+    case "$loaded" in
+    '') echo "readiness-gate: cannot read agent-registry.json at $base; every comment counts in full" >&2 ;;
+    null) echo "readiness-gate: status_comments in agent-registry.json at $base is malformed; every comment counts in full" >&2 ;;
+    *) status_rules=$loaded ;;
+    esac
+}
+
+filter_notices() {
+    filtered="$(printf '%s\n' "$1" "$fp_reviews" "$fp_top" | jq -cs '
+      .[0] as $doc | def partition($surface):
+        (add // []) | map(. as $item | .id as $id |
+          if ($id | type == "number") and .user.type == "Bot" and
+             (($doc.old[$surface] // []) | index($id) == null) and
+             any($doc.expected_activity.notices[]; .surface == $surface and
+                 .actor_id == $item.user.id and .body == $item.body) and
+             (if $surface == "review" then .state == "COMMENTED" else
+               (.created_at | type == "string" and length > 0) and .created_at == .updated_at end)
+          then {notice:"\($surface) \($id)"} else {keep:.} end);
+      [(.[1] | partition("review")), (.[2] | partition("comment"))]')" ||
+        indeterminate malformed-data "cannot classify promotion notices"
+    kept_reviews="$(jq -c '[.[0] | map(.keep // empty)]' <<<"$filtered")"
+    kept_top="$(jq -c '[.[1] | map(.keep // empty)]' <<<"$filtered")"
+}
+
 compute_fingerprint() {
     c1="$(jq -cS '{title,body}' <<<"$fp_pr")" ||
         indeterminate malformed-data "PR object is not hashable"
@@ -849,8 +904,7 @@ compute_fingerprint() {
                                   t:.submitted_at}) | sort_by(.id)' \
         <<<"$fp_reviews")" ||
         indeterminate malformed-data "reviews payload is not hashable"
-    c3="$(jq -c 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at})
-                 | sort_by(.id)' <<<"$fp_top")" ||
+    c3="$(jq -c --arg job activity --argjson rules "$status_rules" -f "$comment_activity" <<<"$fp_top")" ||
         indeterminate malformed-data "top-level comments are not hashable"
     c4="$(jq -c 'add // [] | map({id, u:.user.login, b:.body, t:.updated_at})
                  | sort_by(.id)' <<<"$fp_inline")" ||
@@ -994,10 +1048,21 @@ if [ "$command_name" = behind ]; then
 fi
 
 if [ "$command_name" = fingerprint ]; then
+    if [ -n "$status_rules_arg" ]; then
+        status_rules="$(jq -cn --argjson list "$status_rules_arg" '{status_comments:$list}' 2>/dev/null |
+            usable_status_rules)" && [ "$status_rules" != null ] || usage
+    fi
     fetch_fingerprint_surfaces
     compute_fingerprint
+    if [ -n "$promotion_activity" ]; then
+        baseline=$(jq -cse 'select(length == 1) | .[0] | select([.old.review,.old.comment] | all(type == "array"))' "$promotion_activity") || usage
+        filter_notices "$baseline"
+        activity_fields="$(jq -c --arg full "$fingerprint" '{full_fingerprint:$full,notices:[.[][] | .notice // empty]}' <<<"$filtered")"
+        fp_reviews=$kept_reviews fp_top=$kept_top
+        compute_fingerprint
+    fi
     jq -cn --arg fingerprint "$fingerprint" \
-        '{status:"fingerprint",fingerprint:$fingerprint}'
+        --argjson extra "$activity_fields" '{status:"fingerprint",fingerprint:$fingerprint} + $extra'
     exit 0
 fi
 
@@ -1780,6 +1845,16 @@ required_finders="$(jq -c --argjson prior "$prior_finder_spend" '
     (any($prior[]; .finder == $limits.id and .cycle >= $limits.budget) | not)))
 ' <<<"$required_finders")" || indeterminate finder-indeterminate "cannot apply prior finder budgets"
 codex_required="$(jq 'any(.[]; .id == "codex-cloud")' <<<"$required_finders")"
+activity_fields="$(jq -c --argjson required "$required_finders" --argjson bot "$codex_actor_id" \
+    --arg base "$(jq -r '.base.sha // empty' <<<"$fp_pr")" '
+  .stages.integration as $stage | $stage.expected_activity as $a |
+  if $a == null then {} else
+    [$required[].id as $slug | select(($a.notices | length) > 0) |
+      ([ $stage.finder[]? | select(.id == $slug) | .completion.actor_id ][0] //
+        (if $slug == "codex-cloud" then $bot else null end)) as $id |
+      select(($id | type != "number") or any($a.notices[]; .actor_id == $id)) | $slug] as $bad |
+    {expected_activity:$a, activity_base:$base, activity_conflict:$bad[0]}
+  end' "$record_dir/policy.json")" || indeterminate finder-indeterminate "cannot resolve promotion activity"
 if [ -z "$integrator_result" ]; then
     jq -e '.stage_transitions[-1].stage == "integration" and
       ([.finder_selection[]? | select(.stage == "integration")] | length == 0)' \
@@ -1810,8 +1885,11 @@ if [ -z "$integrator_result" ]; then
         <<<"$required_finders" >/dev/null 2>&1 ||
         indeterminate checker-fast-path-unavailable "resolved integration finders are not proven to be codex-cloud alone; dispatch an integrator and supply --integrator-result"
     # Closed allowlist: do not parse finding prose or exempt the caller.
-    # Empty review bodies carry no prose; every top-level comment counts.
-    non_codex_findings="$(jq -cn --argjson top "$fp_top" --argjson reviews "$fp_reviews" \
+    kept_top=$fp_top kept_reviews=$fp_reviews
+    if jq -e '.expected_activity and (.activity_conflict == null)' <<<"$activity_fields" >/dev/null; then
+        filter_notices "$activity_fields"
+    fi
+    non_codex_findings="$(jq -cn --argjson top "$kept_top" --argjson reviews "$kept_reviews" \
         --argjson bot "$codex_actor_id" '
       [((($top | add // [])[]),
         (($reviews | add // [])[] | select((.body // "") != ""))) |
@@ -1819,7 +1897,7 @@ if [ -z "$integrator_result" ]; then
         select(((.body // "") | gsub("^\\s+|\\s+$"; "")) != "@codex review")]
     ')" || indeterminate malformed-data "PR comment and review bodies could not be classified"
     [ "$(jq 'length' <<<"$non_codex_findings")" -eq 0 ] ||
-        indeterminate checker-fast-path-unavailable "the PR carries bodies outside Codex comments and exact review triggers; dispatch an integrator and supply --integrator-result"
+        indeterminate checker-fast-path-unavailable "a comment or review falls outside Codex bodies, exact review triggers and exact notices declared by the run's own policy. Dispatch an integrator and supply --integrator-result"
     [ "$(jq 'add // [] | length' <<<"$fp_inline")" -eq 0 ] ||
         indeterminate checker-fast-path-unavailable "the PR carries inline review comments; dispatch an integrator and supply --integrator-result"
 
@@ -2542,6 +2620,20 @@ if ! record_semantic_err="$(node "$validate_result_schemas" run "$run_json" \
     indeterminate malformed-data "run.json fails its own semantic validation against the record's adjudication set — its evidence chain, markers, or settlements cannot be trusted: $(printf '%s' "$record_semantic_err" | head -1)"
 fi
 
+# 9g. Render the run's policy disclosure for step 13 now: nothing slow may
+# follow step 12's last network read. A failure is held, so that step 13 reports
+# it after every older condition.
+disclosure= disclosure_error=
+if ! command -v gitleaks >/dev/null 2>&1; then
+    disclosure_error="gitleaks is not installed on this host — render-dev-flow.sh needs it to render the run's policy disclosure"
+elif disclosure_log="$(mktemp "${TMPDIR:-/tmp}/readiness-gate-render.XXXXXX")"; then
+    disclosure="$("$render_dev_flow" policy-disclosure --record "$record_dir" 2>"$disclosure_log")" ||
+        disclosure_error="cannot render the run's policy disclosure: $(cat "$disclosure_log")"
+    rm -f "$disclosure_log" || :
+else
+    disclosure_error="cannot create a temporary file to render the run's policy disclosure"
+fi
+
 # 10. Freeze the evaluated fingerprint, then re-fetch every surface FRESH
 # and require equality before any pass. The evaluated fingerprint hashes the
 # exact bytes the conditions above judged (the gated body, the classified
@@ -2720,6 +2812,37 @@ UNKNOWN | "")
     ;;
 esac
 
+# 13. The run's rendered policy disclosure (harmon-devkit#1474), checked last.
+# The block carries no run id or digest, so only a fresh rendering of --record
+# proves it is this run's and current. Markers are counted as `publish` counts
+# them: one raw begin and one raw end, in that order. CR LF is a line end.
+[ -z "$disclosure_error" ] || indeterminate policy-disclosure-unproven "$disclosure_error"
+disclosure_begin='<!-- dev-flow:begin:policy-disclosure -->'
+disclosure_end='<!-- dev-flow:end:policy-disclosure -->'
+disclosure_state="$(jq -r --arg open "$disclosure_begin" --arg close "$disclosure_end" --arg block "$disclosure" '
+  (.body | gsub("\r\n"; "\n")) as $body
+  | ($body | indices($open)) as $b | ($body | indices($close)) as $e
+  | if ($b | length) == 0 and ($e | length) == 0 then "missing"
+    elif ($b | length) != 1 or ($e | length) != 1 or $b[0] > $e[0] then "unpaired"
+    elif $body | contains($open + "\n" + $block + "\n" + $close) then "current"
+    else "different" end' <<<"$final")" ||
+    indeterminate malformed-data "cannot read the policy disclosure in the PR body"
+if [ "$disclosure_state" != current ]; then
+    if [ "$require_draft" = 1 ]; then
+        disclosure_remedy="run $render_dev_flow publish --record $record_dir --repo $repo --pr $pr --head $head --sections policy-disclosure"
+        # publish refuses a body whose markers are repeated or unpaired.
+        [ "$disclosure_state" != unpaired ] || disclosure_remedy="then $disclosure_remedy"
+    else
+        disclosure_remedy="publish refuses a promoted PR, so use gh pr edit to leave exactly one section in the body: a '$disclosure_begin' line, then the output of $render_dev_flow policy-disclosure --record $record_dir, then a '$disclosure_end' line"
+    fi
+    case "$disclosure_state" in
+    missing) disclosure_detail="the PR body has no rendered policy-disclosure section" ;;
+    unpaired) disclosure_detail="the PR body has more than one policy-disclosure section, or a marker without its pair; with gh pr edit, remove every such marker and the text of each old section" ;;
+    *) disclosure_detail="the PR body's policy-disclosure section is not the run's current one" ;;
+    esac
+    indeterminate policy-disclosure-unproven "$disclosure_detail; $disclosure_remedy"
+fi
+
 if [ "$require_draft" = 1 ]; then
     verdict_condition=ready
     verdict_detail="every mechanically checkable readiness condition holds"
@@ -2736,16 +2859,17 @@ fi
 jq -cn \
     --arg head "$head" \
     --arg fingerprint "$fingerprint" \
-    --arg condition "$verdict_condition" \
+    --argjson extra "$activity_fields" --arg condition "$verdict_condition" \
     --arg detail "$verdict_detail" \
     --arg checker_state "$codex_recheck_state" \
     --arg integrator_result "$integrator_result" \
     --argjson cycle "$codex_cycle" \
+    --argjson status_rules "$status_rules" \
     --slurpfile checks_sf <(printf '%s' "$checks_summary") \
     '{reportable_checks:{failing:($checks_sf[0].optional_failing | .[0:20]),
                          total:($checks_sf[0].optional_failing | length)},
       status:"pass",condition:$condition,head:$head,fingerprint:$fingerprint,
-      detail:$detail}
+      status_rules:$status_rules,detail:$detail} + $extra
      + {cycle_evidence:(if $integrator_result != "" then
           {kind:"integrator-result",path:$integrator_result}
         else {kind:"checker-state",path:$checker_state,cycle:$cycle.cycle} end)}'

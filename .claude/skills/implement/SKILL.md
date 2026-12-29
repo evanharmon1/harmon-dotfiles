@@ -337,8 +337,7 @@ only once its provenance is verified and it is listed in the helper's
 a classified issue resolves indeterminate (exit 3) and keeps its profile tier
 only when the **derived rung would decide**. When an operator tier, an
 honored pin, a `tier:implementer:*` label or a chosen rigor decides instead,
-it applies with exit 0; do not stop that run. This includes harmon-devkit
-until its template update to the harmon-init release carrying #1475.
+it applies with exit 0; do not stop that run.
 Disclose it; never guess a Tier.
 
 ## 4. Inner loop
@@ -376,13 +375,21 @@ Two further obligations that are easy to defer and expensive to defer:
 When the change feels complete, run the repo's definition-of-done gate —
 `task verify` (`[gates].round_code`) where it exists — and loop edit → verify
 until it is green, within any resolved `[rounds.*].full_gate_runs` ceiling
-(default unbounded). Actually run it and read the exit code; "should pass" is
-not a result.
+(default unbounded). It is a heavy gate, so it starts through the gate runner
+and not with `task` directly: `dev-flow-support/SKILL.md` § "Starting a gate"
+has the command and what each ending means, and an orchestrated lane uses the
+command in its brief, unchanged. Actually run it and read the exit code;
+"should pass" is not a result.
 
-Any resolved `[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates`
-value is policy the orchestrator and agent follow, never enforced by a separate
-command; see step 8's **Gate the exact commit that will travel** rule for what
-a spent budget permits and when to escalate.
+For a run with a record the runner enforces any resolved
+`[rounds.*].full_gate_runs` or `[gates].max_concurrent_full_gates` value: it
+counts the full gate runs of the run's issue and holds a run that would exceed
+the slate's ceiling. A session without a run's record starts the gate with the
+plain command; nothing is counted there, and it follows a resolved budget
+itself. The full gates it ran before a record began count against that budget
+too. See step 8's
+**Gate the exact commit that will travel** rule for what a spent budget
+permits and when to escalate.
 
 Never `--no-verify`, never weaken or disable a gate, hook, linter, or test to
 get a change through. If a gate is wrong, fix the gate as part of the work and
@@ -572,28 +579,38 @@ on with the inline procedure.
    each with `--exit` naming how the stage being left ended (the claim, the
    commit, `VERIFY-EXIT=0`). Their `entered_at` is the time of this write,
    not of the work; the exits carry the facts.
-3. **One pass per configured finder slot, per round.** Capture the head first.
-   Where the finder's runner publishes in envelope mode, run **that finder's
-   own task target** so — for a `scripts/finder-review.sh` finder, for
-   example `task challenge:copilot -- --model <model> --envelope --run-id …
-   --head … --stage challenge --round <n> --slot <finder> --tier <challenger
-   tier> --record-dir <record> --base <default branch>`. For a finder of kind
-   `agent`, unless the rule on changed paths in `review/SKILL.md` makes it
-   unavailable, run the stage's own task, `task challenge -- --finder <finder>
-   --policy <record>/policy.json` or `task review -- --finder <finder>
-   --policy <record>/policy.json`, with the same envelope flags for that stage,
-   and as `--tier` the tier that file's `finder_models` resolves for it. It
+3. **One pass per configured finder slot, per round.** Use step 3's `default`
+   and the reservation's `run_id` and `record_directory`. For dispatch,
+   follow the **Runner exception** in `review/SKILL.md` to set `support_dir`
+   and choose where to run Git. Capture once per round.
+
+   ```sh
+   head="$(git rev-parse --verify HEAD)" && base="$(git --no-replace-objects merge-base "$default" "$head")" || exit 2
+   ```
+
+   For an agent, apply the changed-path rule in `review/SKILL.md` to `base` and
+   `head` before dispatch. Carry `support_dir`, `head` and `default` into the
+   dispatch shell. Where the finder's runner publishes in envelope mode, run
+   `dev-flow-support/assets/stage-review.sh`. It starts `dev-flow-support/assets/finder-review.sh`
+   for local non-Codex finders. Set `stage` and `round` to the current pass,
+   `finder` and `slot` to the selected and requested slugs, and `tier` as below.
+
+   ```sh
+   "$support_dir/stage-review.sh" "$stage" --finder "$finder" --policy "$record_directory/policy.json" \
+     --envelope --run-id "$run_id" --head "$head" --stage "$stage" --round "$round" \
+     --slot "$slot" --tier "$tier" --record-dir "$record_directory" --base "$default"
+   ```
+
+   For a CLI finder use its role tier and pass `--model <model>` before
+   `--envelope` when `policy.json` names no model for it or to override one.
+   For an agent use the tier that `policy.json` resolves in `finder_models`. It
    runs only with the envelope flags. Its harness and prompt file come from the
-   registry at the merge base, its model from that policy file. It prints a file
-   under `<record>/candidates/`, which the receipt publishes, so a refused one
-   does not occupy the slot; the other runners still write into `passes/`
-   directly. The task command prints Task's own lines and the runner's messages
-   around that path: take the one line that names a file under
-   `<record>/candidates/`, or call `scripts/stage-review.sh` directly, which
-   prints only the path. A line that starts with `unavailable:` means that no
-   review ran.
-   Codex's envelope mode fails closed today (harmon-devkit#1365), so for every
-   Codex finder run the stage's task without the envelope flags, but name the
+   registry at the merge base, its model from that policy file. The agent runner
+   prints the path under `<record>/candidates/` for the receipt. A line starting
+   with `unavailable:` means no review ran.
+   For CLI finders that do not publish envelopes, including CodeRabbit and Codex
+   (harmon-devkit#1365), omit the envelope flags. Run the direct command or use
+   the stage's task where it dispatches finders. In either case name the
    finder and the run's policy: `task challenge -- --finder <finder> --policy
    <record>/policy.json` or `task review -- --finder <finder> --policy
    <record>/policy.json`. The bare task runs every finder of the stage, at the
@@ -758,22 +775,13 @@ publishing.
   **`task verify` itself** ran, not just the last gate of any kind — step 7's
   security gate only runs `task security`, so a step-6 review fix landing
   after step 5's verify but before step 7 is not re-verified by step 7 alone.
-  Where anything changed since `task verify` last ran, re-run it with a
+  Where anything changed since `task verify` last ran, the change owes the gate of
+  a fix round (`dev-flow-support/SKILL.md` § "Starting a gate") with a
   **clean tree**, so it cannot pass on the strength of uncommitted or
-  untracked files the push would then omit. A resolved full-gate budget
-  (`[rounds.*].full_gate_runs`) is a ceiling on how many times the full gate
-  is run for an issue and changes no gate requirement: when a push still
-  requires the full gate under the repository's policy and the budget is
-  spent, stop and escalate (do not push and do not substitute a lighter gate
-  on your own). A lighter gate (`[gates].round_docs` plus targeted tests for
-  touched files plus `[gates].secret_scan`) covers that push only where the
-  repository's agent instructions, or an attributable operator instruction for
-  this run, say a spent budget permits it — then gate the changed commit on
-  that lighter gate with a **clean tree** and record in the pull request body
-  which commit the last full gate ran on, what changed since, and whose
-  instruction permits it. If the last full gate was red or indeterminate, a
-  spent budget means blocked (a lighter gate never turns a red full gate into
-  a pass). Where the fix followed a step 7 **security** finding, still re-run
+  untracked files the push would then omit. That rule says when the full gate
+  runs again, when a lighter gate stands in for it and what the pull request
+  body then records, and when to stop and ask; never substitute a lighter gate
+  outside it. Where the fix followed a step 7 **security** finding, still re-run
   `task security` against that same commit — a security-only marker never
   authorizes code changed after the last green definition-of-done gate, and
   `task verify` does not itself exercise the security checks.
@@ -1010,7 +1018,7 @@ meant to carry it, where it reads as instruction.
 | `{{claim-handoff}}` | The orchestrator's authenticated claim snapshot: comment ID, author ID, `updated_at`, expected assignees, expected claim labels, and the branch it records |
 | `{{unit-kind}}` | `implementation` or `proposal-only` |
 | `{{verified-facts-and-rulings}}` | Dispatcher's verification and numbered, attributable decisions |
-| `{{gate-commands}}` | The repository's actual gate invocations, one per line (`task check` / `task verify` / `task security` / `task challenge` / `task review` where it uses a Taskfile) |
+| `{{gate-commands}}` | The repository's actual gate invocations, one per line: for a first implementation the full gate through the gate runner, for a fix round its own gate (both: `dev-flow-support` § "Starting a gate"), the others as the repository runs them (`task check` / `task security` / `task challenge` / `task review` where it uses a Taskfile) |
 | `{{repo-tier}}` | `light`, `standard`, or `heavy` — nothing else. Apply the template's own strongest-signal-wins procedure rather than matching a row by description |
 | `{{gate-bounds-override}}` | Repository's own measured bounds, or `None — use the table above.` |
 | `{{codex-model-id}}` | Model id the Codex pane was launched with, or `n/a` for a non-Codex harness |

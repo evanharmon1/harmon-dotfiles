@@ -4645,7 +4645,7 @@ if (!full.disclosures.some(({ code }) => code === 'off-profile-tier') ||
 }
 const profile = JSON.parse(readFileSync(planFile)).revisions.at(-1).plan.policy
 full.rigor = { ...full.rigor, level: profile.rigor, source: profile.rigor_source }
-full.rounds = { ...full.rounds, ...profile.caps, integration_exempt: profile.caps.integration }
+full.rounds = { ...full.rounds, full_gate_runs: null, ...profile.caps, integration_exempt: profile.caps.integration }
 full.breadth = { ...full.breadth, ...profile.breadth, max_in_flight: profile.breadth.max_in_flight ?? profile.breadth.max_parallel_agents }
 full.strategy.name = profile.strategy
 for (const [role, tier] of Object.entries(profile.role_tiers)) full.roles[role].tier = tier
@@ -4764,6 +4764,34 @@ if grep -qE 'Closes #12|<!-- end' "$tmp/pinned-disclosure.md"; then fail "a pin 
     fail "the gate budget is not disclosed exactly once: $(cat "$tmp/pinned-disclosure.md")"
 grep -qF 'gate full_gate_runs overridden to 1' "$tmp/pinned-disclosure.md" || fail "the disclosed gate budget is not the current one"
 pass "a lane's operator pins render in its policy disclosure, with only the current gate budget"
+
+# harmon-devkit#2541: a policy file whose gate disclosure was taken out after
+# resolution does not pass the plan comparison. The profile holds the pin of
+# its current budget, and the file has to state it itself.
+acquire stripped-lane alice --issues 336
+PLAN_REVIEWER_TIER=economy write_plan stripped-lane 336:run-stripped-lane
+node --input-type=module - "$writer" "$state/slates/stripped-lane/plan.json" "$tmp/pinned-policy.json" "$tmp/stripped-policy.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+const [writer, file, budgetFile, strippedFile] = process.argv.slice(2)
+process.argv[1] = file
+const { chainDigest, planPolicy } = await import(writer)
+const policy = JSON.parse(readFileSync(budgetFile))
+writeFileSync(strippedFile, JSON.stringify({ ...policy, disclosures: policy.disclosures.filter((entry) => entry.code !== 'gate-budget-override') }))
+const document = JSON.parse(readFileSync(file))
+const revision = document.revisions[0]
+revision.plan.policy = { ...revision.plan.policy, caps: { ...revision.plan.policy.caps, full_gate_runs: 1 },
+  operator_pins: planPolicy(policy, { operatorPins: [] }).operator_pins }
+revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
+writeFileSync(file, JSON.stringify(document))
+NODE
+expect_refused "a policy file without the profile's gate disclosure" "does not state the gate disclosures of the lane profile" \
+    bash -c 'cd "$1" && node "$2" lane-init --slate stripped-lane --session alice --owner-token "$3" --lane l336 --policy "$4" --at 2026-01-01T00:00:00Z' \
+    _ "$repo" "$writer" "$(token_for stripped-lane)" "$tmp/stripped-policy.json"
+[ ! -e "$state/runs/run-stripped-lane/run.json" ] || fail "a refused policy file still created the run"
+(cd "$repo" && node "$writer" lane-init --slate stripped-lane --session alice \
+    --owner-token "$(token_for stripped-lane)" --lane l336 --policy "$tmp/pinned-policy.json" --at 2026-01-01T00:00:00Z) >/dev/null
+[ -e "$state/runs/run-stripped-lane/run.json" ] || fail "the policy file that states its gate disclosure was refused"
+pass "a policy file that no longer states the profile's gate disclosure does not pass the plan comparison"
 node --input-type=module - "$writer" "$state/slates/pinned-lane/plan.json" "$state/runs/run-pinned-lane/policy.json" <<'NODE'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -4774,6 +4802,38 @@ const plan = JSON.parse(readFileSync(planFile)).revisions.at(-1).plan
 assert.deepEqual(lanePolicyProjection(plan, plan.lanes[0], recorded).disclosures, JSON.parse(readFileSync(recorded)).disclosures)
 NODE
 pass "a fresh run that starts from a recorded projection lists each operator pin once"
+
+# #2659: an omitted value, an explicit equal value and a changed value each have one row.
+acquire limits-lane alice --issues 337
+write_plan limits-lane 337:run-limits-lane
+node --input-type=module - "$asset_dir" "$state/slates/limits-lane/plan.json" "$tmp/limits-policy.json" <<'NODE'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const [assets, file, output] = process.argv.slice(2)
+process.argv[1] = file
+const { chainDigest, planPolicy } = await import(join(assets, 'run-record.mjs'))
+const { resolvePolicy, readBranchPolicy } = await import(join(assets, 'devflow-policy.mjs'))
+// Extra explicit equality at replay must not turn a profile pin into an operator disclosure.
+const policy = resolvePolicy(readBranchPolicy(join(assets, '../../../../../.devflow.toml')), { breadth: 'standard', lanes: 3, maxInFlight: 6, maxAgentRuns: 6 })
+writeFileSync(output, JSON.stringify(policy))
+const document = JSON.parse(readFileSync(file))
+const revision = document.revisions[0]
+revision.plan.policy = planPolicy(policy, { operatorPins: [
+  'intake parallel-lanes = {"answer":3,"default":3,"source":"operator"}',
+  'intake in-flight = {"answer":6,"default":3,"source":"operator"}',
+  'intake agent-runs = {"answer":6,"default":6,"source":"profile"}'] })
+revision.plan.dispatcher.parallel_cap = 3
+revision.digest = chainDigest({ seq: revision.seq, plan: revision.plan, at: revision.at, reason: revision.reason }, revision.prev_digest)
+writeFileSync(file, JSON.stringify(document))
+NODE
+(cd "$repo" && node "$writer" lane-init --slate limits-lane --session alice \
+    --owner-token "$(token_for limits-lane)" --lane l337 --policy "$tmp/limits-policy.json" --at 2026-01-01T00:00:00Z) >/dev/null
+bash "$asset_dir/render-dev-flow.sh" policy-disclosure --record "$state/runs/run-limits-lane" >"$tmp/limits.md"
+for row in 'parallel-lanes 3 (default 3, source operator)' 'in-flight 6 (default 3, source operator)' 'agent-runs 6 (default 6, source profile)'; do
+    [ "$(grep -Fc -- "- session limit: $row" "$tmp/limits.md")" -eq 1 ] || fail "missing or repeated $row: $(cat "$tmp/limits.md")"
+done
+if grep -qF 'operator pin: intake' "$tmp/limits.md"; then fail "the disclosure repeats a sourced pin"; fi
+pass "the three session limits disclose their defaults and sources once"
 
 # A fresh retained run must be usable by confidence-stage consumers immediately.
 acquire retained-lane alice --issues 334
@@ -6208,12 +6268,10 @@ JS
     git init -q -b main "$repo"
     state="$repo/.git/dev-flow-v2"
     # Only what the runner loads: the sandbox hashes the whole reviewed tree.
-    mkdir -p "$repo/scripts/lib" "$repo/prompts" "$repo/ai/skills/universal/dev-flow-support/assets"
-    cp -R "$asset_dir"/{lib,schemas,*.mjs} "$repo/ai/skills/universal/dev-flow-support/assets/"
+    support="$repo/ai/skills/universal/dev-flow-support/assets"
+    mkdir -p "$repo/prompts" "$support"
+    cp -R "$asset_dir"/{lib,schemas,*.mjs,stage-review.sh,finder-review.sh} "$support/"
     cp "$source_root/.devflow.toml" "$repo/"
-    cp "$source_root/scripts/stage-review.sh" "$source_root/scripts/finder-review.sh" "$repo/scripts/"
-    cp "$source_root/scripts/lib/"{review-scope,finder-policy,readonly-sandbox}.sh "$repo/scripts/lib/"
-    cp -R "$source_root/scripts/lib/review-instructions" "$repo/scripts/lib/"
     printf 'Attack the change.\n' >"$repo/prompts/challenger.md"
     printf 'Check the change.\n' >"$repo/prompts/reviewer.md"
     jq '(.families[] | select(.slug == "gemini") | .models[]) |= (.cli_ids = {antigravity: ("fixture-gemini-" + .slug)}) |
@@ -6270,7 +6328,7 @@ JS
             printf 'ANSWER\n'
         } >"$tmp/bin/agy"
         chmod +x "$tmp/bin/agy"
-        (cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
+        (cd "$repo" && FOREMAN_DEVCONTAINER='' "$support/stage-review.sh" challenge --policy "$af_dir/policy.json" --finder gemini-low --envelope \
             --run-id "$af" --head "$head" --stage challenge --round 1 --slot gemini-low --tier standard \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")
     }
@@ -6292,17 +6350,17 @@ an agent finder on another model@@apex@.producer.model = "fixture-gemini-neon"
 an agent finder on another harness@@apex@.producer.harness = "claude-code"
 an agent finder at another tier@@apex@.producer.tier = "frontier"
 a primary agent finder in the slot of another primary@@apex@.payload.slot = "codex-adversarial" | .payload.substitutes_for = "codex-adversarial"
-a primary cli finder below the role tier, exactly as an override resolved it@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-5.6-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
+a primary cli finder below the role tier, exactly as an override resolved it@below the run's resolved challenger tier apex@apex@.producer = {harness: "codex-cli", model: "gpt-6.1-terra", tier: "standard"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"
 an agent finder on another harness at the role tier@@apex@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
 an agent finder on its own harness and model, but at the role tier@@apex@.producer.tier = "apex"
 an agent finder on another harness above the role tier@@frontier@.producer = {harness: "claude-code", model: "claude-opus-5-5", tier: "apex"}
 ROWS
     cp "$tmp/agent-policy.json" "$af_dir/policy.json"
-    jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-5.6-terra" and .tier == "standard"' \
+    jq -e '.finder_models.challenge[] | select(.finder == "codex-adversarial") | .cli_model == "gpt-6.1-terra" and .tier == "standard"' \
         "$af_dir/policy.json" >/dev/null || fail 'fixture: the cli finder is not lowered by its override'
     # A substitute under its own name needs the role's tier, and only that. An
     # admitted form stops at a later check here, so the slot stays free.
-    jq '.producer = {harness: "codex-cli", model: "gpt-6-astra", tier: "apex"} | .payload.finder = "codex-adversarial" |
+    jq '.producer = {harness: "codex-cli", model: "gpt-6.3-astra", tier: "apex"} | .payload.finder = "codex-adversarial" |
         .payload.substitutes_for = "gemini-low" | .payload.counts.P1 = 2' "$candidate" >"$tmp/agent-mutated.json"
     expect_refused 'a substitute at the role tier' 'failed receipt validation' aw receipt --pass "$tmp/agent-mutated.json"
     jq '.producer.tier = "frontier"' "$tmp/agent-mutated.json" >"$tmp/agent-substitute.json"
@@ -6330,7 +6388,7 @@ ROWS
     cmp -s "$candidate" "$af_dir/passes/challenge-r1-gemini-low.json" || fail 'the receipt did not publish the candidate unchanged'
     if dispatch 0 >/dev/null; then fail 'a receipted slot was dispatched again'; fi
     # The other readers of a run directory pass over candidates/.
-    jq '.producer = {harness: "codex-cli", model: "gpt-6-astra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"' \
+    jq '.producer = {harness: "codex-cli", model: "gpt-6.3-astra", tier: "apex"} | .payload.finder = "codex-adversarial" | .payload.slot = "codex-adversarial"' \
         "$candidate" >"$tmp/agent-mutated.json"
     aw receipt --pass "$tmp/agent-mutated.json" >/dev/null
     aw ledger --stage challenge >/dev/null
@@ -6338,7 +6396,7 @@ ROWS
         fail 'the run record does not validate beside candidates/'
     (cd "$repo" && node "$asset_dir/dev-flow-exit.mjs" --run "$af_dir" --stage challenge --policy .devflow.toml --rigor deep \
         --current-head "$head" --history "$af_dir/history.challenge.json" --heads "$af_dir/heads.json" --repo-root . \
-        --verification-only --add-finder challenge:gemini-low --json) >"$tmp/agent-exit.json" 2>&1 || true
+        --verification-only --registry agent-registry.json --add-finder challenge:gemini-low --json) >"$tmp/agent-exit.json" 2>&1 || true
     jq -e '.action == "adjudicate" and .stage == "challenge"' "$tmp/agent-exit.json" >/dev/null ||
         fail "the exit engine does not count the agent finder's pass: $(head -c 900 "$tmp/agent-exit.json")"
     pass "an agent finder's candidate is receipted only as the producer its run's policy resolved, and every other pass needs the role's tier"
@@ -6366,7 +6424,7 @@ ROWS
             printf 'ANSWER\n'
         } >"$tmp/bin/$tool"
         chmod +x "$tmp/bin/$tool"
-        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' ./scripts/stage-review.sh review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
+        candidate="$(cd "$repo" && FOREMAN_DEVCONTAINER='' "$support/stage-review.sh" review --policy "$af_dir/policy.json" --finder "$finder" --envelope \
             --run-id "$af" --head "$head" --stage review --round 1 --slot "$finder" --tier "$(jq -r .tier <<<"$entry")" \
             --record-dir "$af_dir" --base main 2>"$tmp/agent-dispatch.err")" || fail "$finder failed in the review stage: $(cat "$tmp/agent-dispatch.err")"
         jq -e --arg harness "$harness" --argjson entry "$entry" '.role == "reviewer" and .payload.stage == "review" and
