@@ -53,6 +53,9 @@ scheduling only.
 ## Workflows
 
 - `build.yml` — on push/PR to `main`: changes, check, repo-guards, security, then the aggregate **`verify`** job. Security always runs gitleaks + dependency audit + Semgrep CE SAST.
+  It also runs for pull requests into, and pushes to, `batch/**`; those runs
+  report the aggregate as **`verify-batch`** instead of `verify`. See "Batch
+  branches in CI" in [devflow.md](../guides/devflow.md).
   Its `pull_request:` trigger is `[opened, synchronize, reopened]`.
   **`edited` is deliberately absent**: it fires on a title/body edit, and the
   dev loop's readiness gate *requires* body edits to tick
@@ -80,21 +83,28 @@ scheduling only.
   title and body, so a body edit genuinely changes its input. `closing-keywords`
   is a required status check in its own right, keyed by the job id — keep that
   id stable. `task guard:closing-keywords` is the local pre-flight
-  (`scripts/guard-closing-keywords.sh`).
+  (`scripts/guard-closing-keywords.sh`). It runs for PRs into `main` and into
+  `batch/**`. A lane PR into a batch may reference its unfinished issue with
+  `Refs`; if it carries a closing keyword, the issue is checked as usual. A batch
+  PR is checked through its title, body and every commit message, because the
+  lane commits carry the keywords that close issues when the batch lands.
 - `claude-plan` / `claude-implement` / `claude-review` — **mention-only**: an
   explicit `@claude` mention naming `plan`, `implement`, or `review` in a
   comment or review from a sender on the `claude_authorized_members` allowlist. There is no
   label trigger and no open/assign trigger; the retired `claude-plan`,
   `claude-implement`, and `claude-review` labels are gone, because a label or an
   assignment carries no actor the allowlist can check on every path. Each run
-  applies `claim:claude` to the target once the sender gate passes and removes it
-  in an `always()` cleanup step, which covers the failure, step-timeout and
-  cancellation paths. It is not a guarantee: a release whose DELETE fails leaves
-  the marker in place and turns the job **red** on purpose (a masked failure
-  would be permanent, since the next run reads the surviving claim and refuses),
+  applies `claim:claude` to an unclaimed target once the sender gate passes and
+  removes it in an `always()` cleanup step, which covers the failure,
+  step-timeout and cancellation paths. On a target that already carries a
+  `claim:*` or `agent:*` label, `claude-plan` and `claude-implement` refuse to
+  start; `claude-review` only reads and comments, so it runs and leaves that
+  label as it is. The cleanup is not a guarantee: a release whose DELETE fails
+  leaves the marker in place and turns the job **red** on purpose (a masked
+  failure would be permanent, since no later run removes a claim it did not add),
   and runner loss, a force-cancel, or the job cap firing can strand the label
-  with no cleanup at all. A stranded `claim:claude` blocks further mentions on
-  that target until someone removes it by hand.
+  with no cleanup at all. A stranded `claim:claude` blocks further `plan` and
+  `implement` mentions on that target until someone removes it by hand.
 - `sync-devkit-release.sh` mirrors registry-named schemas from newly vendored
   `dev-flow-support/assets/schemas/` into `ai/schemas/` and existing template
   twins before scope validation and verification; missing sources abort the sync.
@@ -114,6 +124,50 @@ scheduling only.
 - `classification-reconcile.yml` / `classification-event.yml` — keep each open
   issue's derived Tier and `needs-triage` current: a schedule plus a per-issue
   job for human edits (see [Issue classification reconciler](#issue-classification-reconciler)).
+- `report-failed-runs.yml` — tells the maintainer when a run nobody watches
+  fails (see [Failed-run report](#failed-run-report)).
+
+## Failed-run report
+
+`report-failed-runs.yml` starts after every finished run of a watched workflow
+and keeps **one** rolling issue for the repository. The issue mentions a person
+and names each failing workflow with its run, commit and failed jobs. A new
+issue or a comment appears only when something starts to fail; a repeat updates
+the body. When nothing fails any more, the issue closes with a comment. The
+logic is `scripts/report-failed-runs.sh`, tested offline by
+`task test:report-failed-runs`. It needs Issues enabled in the repository.
+
+- **Watched:** `build.yml` and every scheduled workflow. The
+  `workflows:` list in the workflow file is the only list; add a scheduled
+  workflow of your own to it. The test fails when one of these is missing. Other
+  workflows that run on a push are not watched unless you add them. The default
+  branch must be called `main`.
+- **Counted:** a push run and a scheduled run (`schedule` or
+  `repository_dispatch`) can run different jobs, so each kind fails and recovers
+  for itself. `workflow_dispatch`, pull request, merge group and fork runs never
+  count. A cancelled or skipped run says nothing, so the result before it stands.
+- **Failing until proven otherwise:** only a successful run that is as new as the
+  recorded failure, or newer, is a recovery. After a lost event the status is
+  right again with the next one, but the message about a recovery in between can
+  be missing.
+- **By hand:** closing the issue does not silence it; the next event opens a new
+  one while something still fails. A result stays when its workflow no longer
+  runs, because it was disabled or lost that trigger. Then delete its failed runs
+  of that kind that are newer than the last success of the same kind, and close
+  the issue. After a rename, replace the old name in the list. The mention comes
+  from the `code_owner` answer, not from `CODEOWNERS`; change `MENTION` in the
+  workflow to reach somebody else.
+- **Not reported:** a failure of the report itself, which only the Actions tab
+  shows; a failure that a later run of the same workflow has repaired before the
+  report starts; a run that GitHub ends as `cancelled`, which a job that hits its
+  `timeout-minutes` may be; and some runs of an invalid workflow file, which
+  GitHub files under no workflow name.
+- **Cost:** one short job for each finished run of a watched workflow on the
+  default branch, which a private repository pays as at least one minute.
+- **Messages outside GitHub:** none here. The Copier answers `notification_channel`
+  (Slack, Telegram or Discord) and `use_pushover` (paid, for emergencies) add them.
+- **Labels:** the report sets none, so the classification reconciler adds
+  `needs-triage` to the issue as to any other. Leave it there.
 
 ## Issue classification reconciler
 
@@ -383,6 +437,8 @@ repository-scoped `GITHUB_TOKEN` with `issues: write` (see
 [Issue classification reconciler](#issue-classification-reconciler)), and an
 organization-wide walk mints an App installation token in its own job and
 pins its script's source by a `ref:` that Renovate does not bump.
+The [failed-run report](#failed-run-report) uses only `GITHUB_TOKEN`, with
+`issues: write`.
 Third-party actions are pinned by commit SHA and bumped by Renovate.
 
 ## Releases

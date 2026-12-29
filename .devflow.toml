@@ -5,7 +5,8 @@
 # (horizontal scale: agent runs + parallelism), [convergence] (computed stage
 # exits), [role.*] (per-role tier baselines and family/harness preferences),
 # [stage.*] (stage → registry actors), [review_guidelines] (where the one copy
-# of the reviewer instructions lives). Model-tier CLASSIFICATION lives in
+# of the reviewer instructions lives), [session_defaults] (start-of-session
+# /orchestrate intake defaults). Model-tier CLASSIFICATION lives in
 # agent-registry.json (each model entry carries its stratum); this file holds
 # tier_order, the per-role/per-rigor tier CHOICES, and [tier.matrix] — the
 # risk × complexity matrix that derives an issue's Tier (ADR 2026-09-30 D4).
@@ -13,6 +14,12 @@
 #
 # Schema v2 is an incompatible change under ADR 2026-08-25: v1 consumers reject
 # this file with a migration hint; v2 consumers refuse the v1/legacy shapes.
+#
+# After an edit, run `task test:devflow-policy` (part of `task verify`). It fails
+# when the vendored .claude/skills/dev-flow-support/assets/devflow-policy.mjs
+# does not accept this file, and skips until `task sync:skills` has vendored
+# that reader. It does not catch an unknown or mistyped optional key
+# (docs/guides/devflow.md, "Policy check in verify").
 schema_version = 2
 
 default_rigor    = "standard"
@@ -32,6 +39,11 @@ rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
 # capability). An unqualified tier:<value> label is not a role override: it is
 # the issue's stored Tier — a cache of the derived Tier, or the pinned Tier when
 # tier:pinned is also present.
+# The bottom rung is `micro`: the smallest qualified model, hosted or
+# self-hosted — a capability, not where the model runs (that is the registry's
+# `-local` harness variants). `local` is its deprecated alias (ADR 2026-12-20):
+# a policy may still declare it in place of `micro`, and the other spelling,
+# wherever it appears, resolves as the declared rung with a warning.
 # `adaptive` is retired (ADR 2026-09-30 D8): it is not a rung, a leftover
 # tier:adaptive label resolves as if absent with a warning, and `adaptive` as
 # a configured or operator tier is rejected. Escalation climbs one rung at a time in
@@ -39,18 +51,20 @@ rigor_order = ["cursory", "light", "standard", "thorough", "deep", "forensic"]
 # only where the resolved rigor's tier_escalation allows it, and never
 # switches family or vendor (family fallback is [role.*].families' separate,
 # horizontal axis). An exhausted ladder stops with a report.
-tier_order = ["local", "economy", "standard", "frontier", "apex"]
+tier_order = ["micro", "economy", "standard", "frontier", "apex"]
 
 # ── Resolution ──────────────────────────────────────────────────────────────
 #   explicit operator instruction (attributable channel; never issue/PR text)
 #     > rigor:*/strategy:* labels > defaults above > built-in fallback
 # tier:<role>:* labels refine the resolved profile ([role.*] baseline, then
 # the rigor level's *_tier override). The implementer tier has two more
-# rungs (ADR 2026-09-30 D5), each setting the implementer only:
+# rungs (ADR 2026-09-30 D5, 2026-12-26), each setting the implementer only:
 #   operator tier instruction > pinned Tier (tier:pinned, provenance of both
-#   the marker and the value verified) > tier:<role>:* label / the profile of
-#   an operator- or rigor:*-chosen rigor > derived Tier ([tier.matrix]) >
-#   default_rigor's profile
+#   the marker and the value verified) > tier:<role>:* label > derived Tier
+#   ([tier.matrix]) > the resolved rigor's profile
+# Choosing a rigor never displaces the derived Tier. The vendored reader follows
+# this from the skills release that carries harmon-devkit#2054; before it, a
+# chosen rigor's profile outranks the derived Tier.
 # Off-default/off-profile resolutions — including a role tier a pin or a
 # derived Tier leaves below the implementer — are disclosed in the PR body,
 # never corrected. Merge-base rule: when the change under review
@@ -92,7 +106,7 @@ challenger_tier   = "standard"
 reviewer_tier     = "economy"
 integrator_tier   = "economy"
 tier_escalation   = false
-description       = "Rigor: one quick adversarial glance, economy elsewhere — near-zero-risk changes"
+description       = "Rigor: one quick adversarial glance, economy reviewer — near-zero-risk changes"
 
 [rigor.light]
 rounds            = "light"
@@ -103,7 +117,7 @@ challenger_tier   = "frontier"
 reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = false
-description       = "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
+description       = "Rigor: light rounds, frontier orchestrator/challenger, standard reviewer"
 
 [rigor.standard]
 rounds            = "standard"
@@ -114,7 +128,7 @@ challenger_tier   = "frontier"
 reviewer_tier     = "standard"
 integrator_tier   = "economy"
 tier_escalation   = true
-description       = "Rigor: standard rounds and breadth, frontier challenger, standard implementer — the default"
+description       = "Rigor: standard rounds and breadth, frontier challenger, standard reviewer — the default"
 
 [rigor.thorough]
 rounds            = "thorough"
@@ -136,7 +150,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "frontier"
 integrator_tier   = "economy"
 tier_escalation   = true
-description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
+description       = "Rigor: deep rounds, apex orchestrator/challenger, frontier reviewer"
 
 [rigor.forensic]
 rounds            = "forensic"
@@ -147,7 +161,7 @@ challenger_tier   = "apex"
 reviewer_tier     = "apex"
 integrator_tier   = "standard"
 tier_escalation   = true
-description       = "Rigor: maximum scrutiny at every role — irreversible failure modes, security, data paths"
+description       = "Rigor: maximum scrutiny, apex challenger/reviewer — irreversible failures, security, data paths"
 
 # A [rigor.<level>.convergence] table may replace `converged`, `diverging`,
 # or both with a full composed expression, but only when the replacement is
@@ -197,6 +211,11 @@ description       = "Rigor: maximum scrutiny at every role — irreversible fail
 # promotion past them. 0 = the first finding needing a code fix escalates.
 # wall_clock_min: elapsed-time ceiling for the whole run; at it, stop and
 # post a blocker report — never trim an unfinished stage to fit.
+# full_gate_runs (optional, integer 1..100): per-issue ceiling on full
+# definition-of-done gate runs ([gates].round_code). Absent (the shipped
+# default) = unbounded. Add e.g. `full_gate_runs = 1` to a [rounds.*] table.
+# Requires harmon-devkit v0.84.0 or later (older policy readers ignore it).
+# A red full gate stays red. See [gates].after_red_full_gate for fix pushes.
 # A fully-disabled custom policy (all caps 0) remains schema-valid for repos
 # that want zero AI review at a level; no shipped level uses one.
 
@@ -323,6 +342,19 @@ pre_pr          = "security"          # after asserting a round-gate marker on
 # The ONLY copy of the docs-only allowlist; the push helper re-derives the
 # classification from the diff — never trusts the caller's word for it.
 docs_only_paths = ["docs/**", "specs/**", "*.md"]   # (allowlist)
+# Optional slate-wide concurrency ceiling on full gate runs (integer 1..100);
+# absent (the shipped default) = unbounded. Requires harmon-devkit v0.84.0 or
+# later (older policy readers silently ignore it).
+# max_concurrent_full_gates = 1
+# After a red full gate with no budget left, "ask" (default) stops and asks
+# the operator. "lighter-gate" permits a fix under the conditions in AGENTS.md.
+# The vendored policy reader does not read or check this key yet; agents read it here.
+# The schema accepts only these two values. Where nothing checks the file,
+# any other value counts as "ask".
+# Once the budget is spent, an indeterminate full gate (a hang, a killed run
+# or a run with no exit line) stops the lane under either setting.
+# With budget left, the lane may run the full gate again.
+# after_red_full_gate = "ask"
 
 # ── Review guidelines — what every reviewer is told, from one file ──────────
 # Names the canonical reviewer instructions: review priorities, the P0–P3
@@ -340,6 +372,30 @@ docs_only_paths = ["docs/**", "specs/**", "*.md"]   # (allowlist)
 file            = "docs/review-guidelines.md"
 challenge_focus = ""
 review_focus    = ""
+
+# ── Session defaults — start-of-session /orchestrate intake defaults ────────
+# Optional repository defaults for how an orchestration session behaves around
+# the execution policy (evanharmon1/harmon-devkit#2511). An operator's
+# per-slate intake answer overrides these defaults and is disclosed in the PR
+# body. Session behavior only — no key or value here may disable a
+# deterministic gate, a handoff-check condition, a policy-required follow-up
+# filing, or a mandatory human approval (always_ask may extend, never remove,
+# scope-changes and cap-overrides; teardown_after_merge refuses branches = true
+# when worktrees = false). The session end condition is a per-slate answer
+# defaulting to slate done rather than a repository policy key.
+[session_defaults]
+dispatch_order               = "orchestrator-choice"
+refill_freed_slot            = true
+mid_session_additions        = "same-milestone"
+on_usage_limit               = "pause-until-reset"
+follow_up_filing             = "required-only"
+always_ask                   = ["scope-changes", "cap-overrides"]   # (all-of)
+lane_permission_prompts      = "single-approval-only"
+escalation_channel           = "push-notification"
+teardown_after_merge         = { branches = true, worktrees = true, tabs = true }
+run_retro                    = true
+status_board_cadence_minutes = 30
+status_board_style           = "combined"
 
 [run.standardize-repo]
 rigor    = "standard"
@@ -490,6 +546,14 @@ finder = [
 # stage implements it; until then every request waits for CI, as after-ci.
 review_trigger = "after-ci"
 
+# Land a skills pin with harmon-devkit#1532 on the default branch first.
+# The merge base's reader judges the branch. Older pins reject the file
+# (unsupported_key). For actor_id use the bot user ID from
+# gh api "users/<name>[bot]" --jq .id, never the GitHub App ID.
+# [stage.integration.expected_activity]
+# notices = [{ actor_id = 424242, surface = "review", body = "[Demo] *paused*" }]
+# workflows = [".github/workflows/ready.yml"]
+
 # ── Strategies — how the work is organized ──────────────────────────────────
 # topology/planning/delegation/coordination semantics and the
 # strategy-x-rigor compatibility rules are unchanged from schema v1
@@ -554,8 +618,8 @@ description = "Strategy: human owns central decisions; AI does bounded pieces"
 # implementer tier only; the other roles keep the resolved profile's tiers.
 # Absent matrix + a classified issue = indeterminate, never a guess.
 [tier.matrix]
-xs = { trivial = "local",    low = "local",    medium = "economy",  high = "standard", critical = "frontier" }
-s  = { trivial = "local",    low = "economy",  medium = "standard", high = "standard", critical = "frontier" }
+xs = { trivial = "micro",    low = "micro",    medium = "economy",  high = "standard", critical = "frontier" }
+s  = { trivial = "micro",    low = "economy",  medium = "standard", high = "standard", critical = "frontier" }
 m  = { trivial = "economy",  low = "standard", medium = "standard", high = "frontier", critical = "apex" }
 l  = { trivial = "standard", low = "standard", medium = "frontier", high = "frontier", critical = "apex" }
 xl = { trivial = "frontier", low = "frontier", medium = "frontier", high = "apex",     critical = "apex" }
@@ -573,8 +637,8 @@ xl = { trivial = "frontier", low = "frontier", medium = "frontier", high = "apex
 #       { "slug": "haiku",  "display_name": "Haiku",  "tier": "economy"  }
 #   - escalation chains → derived: one rung up tier_order (see top of file)
 #   - local endpoint binding → the registry's `-local` harness variants
-#     (ADR 2026-08-07) already carry it; `local`-tier models are those served by a
-#     registered local harness
+#     (ADR 2026-08-07) already carry it; where a model runs is a harness fact,
+#     independent of its rung (a `micro` model may be hosted or self-hosted)
 # Adding a model is now ONE edit in ONE file (the registry); this file never
 # names a concrete model. Both files resolve under the merge-base rule when
 # edited by the change under review.
