@@ -107,12 +107,14 @@
       "purpose": "Slate membership only; not an issue state or ownership marker.",
       "axis": "meta",
       "source": "inline",
-      "writers": ["tool:orchestrate"],
+      "writers": [
+        "tool:orchestrate"
+      ],
       "writer_note": "/orchestrate automation that applies and removes this label is pending harmon-devkit#1688; until it lands, nothing applies the provisioned label.",
       "readers": "humans; /claim membership reporting is pending harmon-devkit#1688",
       "lifecycle": "tool-managed",
       "lifecycle_note": "Provisioned but unused until /orchestrate automation that applies and removes the label lands in harmon-devkit#1688.",
-      "trust_note": "provisioned; **membership-only** — not a state or ownership signal; counts toward no ceiling",
+      "trust_note": "provisioned; **membership-only** \u2014 not a state or ownership signal; counts toward no ceiling",
       "exclusive": false,
       "provision": true,
       "color": "8250DF",
@@ -182,7 +184,10 @@
         {
           "value": "blocked",
           "description": "External blocker or draft PR awaiting human input (reason in a comment)",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "humans at triage; agents when a draft PR needs a human decision or input",
           "readers": "humans, the Triage view and delivery PRs"
         },
@@ -205,7 +210,10 @@
         {
           "value": "parked",
           "description": "Draft PR passed the handoff check and is waiting its turn in the merge queue",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "the orchestrator after the handoff check",
           "readers": "humans and the merge queue",
           "lifecycle_note": "draft delivery PR waiting behind the queue head; removed when promoted, blocked, merged or closed"
@@ -213,7 +221,10 @@
         {
           "value": "merge-ready",
           "description": "Queue-head PR passed the live handoff check and awaits human review or merge",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "the orchestrator after the live handoff check",
           "readers": "humans and the merge queue",
           "lifecycle_note": "promoted queue-head delivery PR; removed when its handoff check is invalidated, or the PR merges or closes"
@@ -221,10 +232,73 @@
         {
           "value": "needs-review",
           "description": "An agent still owes review work on the delivery PR",
-          "writers": ["human", "agent"],
+          "writers": [
+            "human",
+            "agent"
+          ],
           "writer_note": "agents tracking review work they still owe",
           "readers": "humans, the review list; the agent queue, which excludes it",
           "lifecycle_note": "added when an agent owes review work on the issue's delivery PR; removed when it owes none (handoff to a human for review or merge), when review pulls work back into fix rounds (the claim takes over), when the issue closes, or when the delivery PR ends (merged into any branch or closed unmerged)"
+        },
+        {
+          "value": "fixing",
+          "description": "A recorded fix round is in progress",
+          "writers": [
+            "human",
+            "agent"
+          ],
+          "writer_note": "dev-flow-support stage-labels.mjs after a recorded transition",
+          "lifecycle_note": "derived from the current recorded transition; removed at handoff or terminal close"
+        },
+        {
+          "value": "verifying",
+          "description": "The definition-of-done gate is running",
+          "writers": [
+            "human",
+            "agent"
+          ],
+          "writer_note": "dev-flow-support stage-labels.mjs after a recorded transition",
+          "lifecycle_note": "derived from the current recorded transition; removed at handoff or terminal close"
+        }
+      ]
+    },
+    {
+      "family": "stage",
+      "prefix": "stage",
+      "purpose": "Furthest dev-loop stage reached by the active run, mirrored onto open same-repository delivery PRs.",
+      "axis": "workflow",
+      "source": "inline",
+      "writers": [
+        "human",
+        "agent"
+      ],
+      "writer_note": "dev-flow-support stage-labels.mjs after the record commits; reconcile repairs lag",
+      "readers": "humans and lifecycle audit",
+      "lifecycle": "transient",
+      "lifecycle_note": "fix rounds retain the furthest stage; removed at handoff or terminal close",
+      "exclusive": true,
+      "provision": true,
+      "color": "1D76DB",
+      "values": [
+        {
+          "value": "implement",
+          "description": "Dev-loop stage: implement"
+        },
+        {
+          "value": "challenge",
+          "description": "Dev-loop stage: challenge"
+        },
+        {
+          "value": "review",
+          "description": "Dev-loop stage: review"
+        },
+        {
+          "value": "security",
+          "description": "Dev-loop stage: security"
+        },
+        {
+          "value": "integration",
+          "description": "Dev-loop stage: integration"
         }
       ]
     },
@@ -453,8 +527,12 @@
           "description": "Shared agent skills and skills sync; subsystem workflow skills belong to that subsystem's area"
         },
         {
-          "value": "gauntlet",
-          "description": "The challenge/review second-model stage: scripts, gates, and skill wiring"
+          "value": "review",
+          "description": "Code of the challenge and review stages: reviewer agent, exit script, round tooling"
+        },
+        {
+          "value": "integration",
+          "description": "Code of the integration stage: integrator agent, handoff check, Codex cycle checker"
         },
         {
           "value": "chezmoi",
@@ -523,6 +601,20 @@
         {
           "value": "none",
           "description": "Inapplicable: the work belongs to no single codebase subsystem"
+        },
+        {
+          "value": "gauntlet",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `area:review`, after the stages it covers",
+          "lifecycle_note": "rename the label in place to `area:review`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:gauntlet=area:review`"
+        },
+        {
+          "value": "shepherd",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `area:integration`, after the stage it covers",
+          "lifecycle_note": "rename the label in place to `area:integration`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:shepherd=area:integration`"
         }
       ]
     },
@@ -791,22 +883,22 @@
       "readers": "agents, when entering the Dev Loop",
       "lifecycle": "durable",
       "lifecycle_note": "set when the default rigor is wrong for the change; survives the work",
-      "trust_note": "provisioned; **read by agents** \u2014 selects a rounds policy, five role tiers, and a breadth envelope; arms nothing",
+      "trust_note": "provisioned; **read by agents** \u2014 selects a rounds policy, a profile tier for each of the five roles, and a breadth envelope; arms nothing",
       "exclusive": false,
       "provision": true,
       "color": "D4C5F9",
       "values": [
         {
           "value": "cursory",
-          "description": "Rigor: one quick adversarial glance, economy elsewhere \u2014 near-zero-risk changes"
+          "description": "Rigor: one quick adversarial glance, economy reviewer \u2014 near-zero-risk changes"
         },
         {
           "value": "light",
-          "description": "Rigor: light rounds, frontier orchestrator/challenger, economy implementer"
+          "description": "Rigor: light rounds, frontier orchestrator/challenger, standard reviewer"
         },
         {
           "value": "standard",
-          "description": "Rigor: standard rounds and breadth, frontier challenger, standard implementer \u2014 the default"
+          "description": "Rigor: standard rounds and breadth, frontier challenger, standard reviewer \u2014 the default"
         },
         {
           "value": "thorough",
@@ -814,11 +906,11 @@
         },
         {
           "value": "deep",
-          "description": "Rigor: deep rounds, apex orchestrator/challenger, frontier implementer/reviewer"
+          "description": "Rigor: deep rounds, apex orchestrator/challenger, frontier reviewer"
         },
         {
           "value": "forensic",
-          "description": "Rigor: maximum scrutiny at every role \u2014 irreversible failure modes, security, data paths"
+          "description": "Rigor: maximum scrutiny, apex challenger/reviewer \u2014 irreversible failures, security, data paths"
         }
       ]
     },
@@ -843,8 +935,8 @@
       "color": "7057FF",
       "values": [
         {
-          "value": "local",
-          "description": "Model tier: work a small self-hosted model can do, possibly slowly"
+          "value": "micro",
+          "description": "Model tier: smallest qualified model, wherever it runs; escalation allowed"
         },
         {
           "value": "economy",
@@ -881,6 +973,15 @@
           "readers": "humans \u2014 retired, see the derived Tier (`tier:<value>`)",
           "trust_note": "retired \u2014 no rung on the Tier scale (ADR 2026-09-30 D8); never provisioned",
           "lifecycle_note": "remove the label from each issue \u2014 it then resolves through its derived Tier \u2014 then use guarded `--prune`"
+        },
+        {
+          "value": "local",
+          "description": "Model tier: deprecated spelling of micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "readers": "readers still resolve it as the bottom rung during the alias window",
+          "trust_note": "retired \u2014 renamed to `tier:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:local=tier:micro`"
         }
       ]
     },
@@ -903,8 +1004,8 @@
       "color": "7057FF",
       "values": [
         {
-          "value": "tier:orchestrator:local",
-          "description": "Tier override: pin the orchestrator to local \u2014 self-hosted endpoint first"
+          "value": "tier:orchestrator:micro",
+          "description": "Tier override: pin the orchestrator to micro \u2014 smallest qualified model"
         },
         {
           "value": "tier:orchestrator:economy",
@@ -923,8 +1024,16 @@
           "description": "Tier override: pin the orchestrator to apex \u2014 mythos-class leading edge"
         },
         {
-          "value": "tier:implementer:local",
-          "description": "Tier override: pin the implementer to local \u2014 self-hosted endpoint first"
+          "value": "tier:orchestrator:local",
+          "description": "Tier override: deprecated spelling of tier:orchestrator:micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `tier:orchestrator:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:orchestrator:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:orchestrator:local=tier:orchestrator:micro`"
+        },
+        {
+          "value": "tier:implementer:micro",
+          "description": "Tier override: pin the implementer to micro \u2014 smallest qualified model"
         },
         {
           "value": "tier:implementer:economy",
@@ -943,8 +1052,16 @@
           "description": "Tier override: pin the implementer to apex \u2014 mythos-class leading edge"
         },
         {
-          "value": "tier:reviewer:local",
-          "description": "Tier override: pin the reviewer to local \u2014 self-hosted endpoint first"
+          "value": "tier:implementer:local",
+          "description": "Tier override: deprecated spelling of tier:implementer:micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `tier:implementer:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:implementer:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:implementer:local=tier:implementer:micro`"
+        },
+        {
+          "value": "tier:reviewer:micro",
+          "description": "Tier override: pin the reviewer to micro \u2014 smallest qualified model"
         },
         {
           "value": "tier:reviewer:economy",
@@ -963,8 +1080,16 @@
           "description": "Tier override: pin the reviewer to apex \u2014 mythos-class leading edge"
         },
         {
-          "value": "tier:challenger:local",
-          "description": "Tier override: pin the challenger to local \u2014 self-hosted endpoint first"
+          "value": "tier:reviewer:local",
+          "description": "Tier override: deprecated spelling of tier:reviewer:micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `tier:reviewer:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:reviewer:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:reviewer:local=tier:reviewer:micro`"
+        },
+        {
+          "value": "tier:challenger:micro",
+          "description": "Tier override: pin the challenger to micro \u2014 smallest qualified model"
         },
         {
           "value": "tier:challenger:economy",
@@ -983,8 +1108,16 @@
           "description": "Tier override: pin the challenger to apex \u2014 mythos-class leading edge"
         },
         {
-          "value": "tier:integrator:local",
-          "description": "Tier override: pin the integrator to local \u2014 self-hosted endpoint first"
+          "value": "tier:challenger:local",
+          "description": "Tier override: deprecated spelling of tier:challenger:micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `tier:challenger:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:challenger:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:challenger:local=tier:challenger:micro`"
+        },
+        {
+          "value": "tier:integrator:micro",
+          "description": "Tier override: pin the integrator to micro \u2014 smallest qualified model"
         },
         {
           "value": "tier:integrator:economy",
@@ -1001,6 +1134,14 @@
         {
           "value": "tier:integrator:apex",
           "description": "Tier override: pin the integrator to apex \u2014 mythos-class leading edge"
+        },
+        {
+          "value": "tier:integrator:local",
+          "description": "Tier override: deprecated spelling of tier:integrator:micro",
+          "retired": true,
+          "writer_note": "nobody \u2014 renamed",
+          "trust_note": "retired \u2014 renamed to `tier:integrator:micro` (ADR 2026-12-20); never provisioned",
+          "lifecycle_note": "rename the label in place to `tier:integrator:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:integrator:local=tier:integrator:micro`"
         }
       ]
     },

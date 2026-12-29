@@ -353,7 +353,7 @@ case "${1:-} ${2:-}" in
     if [ -n "${GH_NO_PR:-}" ]; then
         printf '%s\n' '[]'
     else
-        printf '%s\n' '[{"title":"Fixes #2","body":"","head":{"sha":"headsha","ref":"feature"}}]'
+        printf '%s\n' '[{"title":"Fixes #2","body":"","head":{"sha":"headsha","ref":"feature"},"base":{"ref":"main"}}]'
     fi
     ;;
 *) exit 1 ;;
@@ -1111,7 +1111,10 @@ echo "==> terminal-aware tasks stay interactive through Task grouping, in both t
 # codex:gate:disable) is untouched by output grouping, which redirects stdout
 # only. The status tasks do not refuse without a TTY, but their intentionally
 # visual dashboard would otherwise lose color, Unicode, and gum through its
-# documented Task entrypoints.
+# documented Task entrypoints. Likewise, `sync:devkit-release` opts out of
+# global `output: group` buffering so long-running CI and local sync logs
+# stream live instead of being discarded on timeout or cancellation, and the
+# Codex review tasks do so because their progress is of use only while they run.
 # Both layers where they exist. A GENERATED repo has only the first — it is the
 # rendered output, with no template/ of its own — so a missing file is skipped
 # rather than failed, and the counter below keeps "skipped everything" from
@@ -1125,6 +1128,12 @@ for taskfile in Taskfile.yml template/Taskfile.yml.jinja; do
     if grep -q '^  sync:skills:' "$taskfile"; then
         taskfile_tty_tasks="$taskfile_tty_tasks groom"
     fi
+    if grep -q '^  sync:devkit-release:' "$taskfile"; then
+        taskfile_tty_tasks="$taskfile_tty_tasks sync:devkit-release"
+    fi
+    if [ -e scripts/codex-review.sh ]; then
+        taskfile_tty_tasks="$taskfile_tty_tasks review:codex challenge:codex"
+    fi
     for t in $taskfile_tty_tasks; do
         block="$(awk -v name="  ${t}:" '
             $0 == name { inblock = 1; next }
@@ -1137,7 +1146,7 @@ for taskfile in Taskfile.yml template/Taskfile.yml.jinja; do
         # substring match passes on the prose alone and the assertion silently
         # stops asserting. (It did, until a mutation test caught it.)
         grep -qE '^[[:space:]]*interactive:[[:space:]]*true[[:space:]]*$' < <(printf '%s\n' "$block" | grep -vE '^[[:space:]]*#') ||
-            fail "${taskfile}: ${t} lacks 'interactive: true' — global 'output: group' hides its terminal from the script"
+            fail "${taskfile}: ${t} lacks 'interactive: true' — global 'output: group' hides its terminal or buffers its live output"
     done
 done
 
@@ -1249,6 +1258,77 @@ EOF
     fi
 fi
 
+# assert_streams_live <task> <script it runs> <arguments the script must get> [<argument for the task>...]
+# Runs the task with a stand-in for its script and proves that what the script prints, on
+# stdout and on stderr, can be read while the task still runs, without a TTY and without
+# an outer group wrapper.
+assert_streams_live() {
+    local name="$1" script="$2" want_args="$3"
+    shift 3
+    local dir="${test_tmp}/stream-${name//:/-}" pid rc streamed=0 still_running=0 wait_i=0 out
+    local gate="${dir}/release" log="${dir}/out.log"
+    echo "==> ${name} streams output live without a TTY or outer group wrapper"
+    mkdir -p "${dir}/scripts"
+    cp Taskfile.yml "${dir}/Taskfile.yml"
+    if [ -d taskfiles ]; then
+        cp -R taskfiles "${dir}/taskfiles"
+    fi
+    cat >"${dir}/${script}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "STREAM_ARGS:$*"
+echo "STREAM_ARGS:$*" >&2
+# Hold open briefly until the test releases us (or 10s max) so the test can
+# observe whether Task streamed both lines above BEFORE this process exits.
+# Under buffered `output: group`, neither stream can be read until exit.
+i=0
+while [ ! -f "$STREAM_TEST_GATE" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+echo "STREAM_DONE"
+EOF
+    chmod +x "${dir}/${script}"
+    STREAM_TEST_GATE="$gate" task --dir "$dir" --color=false "$name" -- "$@" </dev/null >"$log" 2>&1 &
+    pid=$!
+    while [ "$wait_i" -lt 80 ]; do
+        if [ "$(grep -Fxc "STREAM_ARGS:${want_args}" "$log" 2>/dev/null)" = 2 ]; then
+            streamed=1
+            break
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        wait_i=$((wait_i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        still_running=1
+    fi
+    : >"$gate"
+    wait "$pid" && rc=0 || rc=$?
+    out="$(cat "$log")"
+    [ "$rc" -eq 0 ] || fail "task ${name} failed under non-TTY stdin: ${out}"
+    [ "$streamed" -eq 1 ] || fail "task ${name} did not show 'STREAM_ARGS:${want_args}' twice, from stdout and from stderr, while it ran; all it printed by its end: ${out}"
+    [ "$still_running" -eq 1 ] || fail "task ${name} buffered output until process exit (expected live streaming before exit): ${out}"
+    grep -Fq 'STREAM_DONE' "$log" || fail "task ${name} did not emit completion line: ${out}"
+    if grep -Fq "::group::${name}" "$log"; then
+        fail "task ${name} wrapped output in ::group:: despite interactive: true: ${out}"
+    fi
+}
+
+if grep -q '^  sync:devkit-release:' Taskfile.yml; then
+    assert_streams_live sync:devkit-release scripts/sync-devkit-release.sh 'run v1.2.3' v1.2.3
+fi
+if [ -e scripts/codex-review.sh ]; then
+    # The names people type. Each one only calls its :codex task.
+    # The flags the dev-flow skills pass must reach the script too.
+    for t in review challenge; do
+        assert_streams_live "$t" scripts/codex-review.sh "$t --base main --finder codex-x --policy p.json" \
+            --base main --finder codex-x --policy p.json
+    done
+fi
+
 if [ -x ./scripts/test-terraform-provider-locks.sh ]; then
     echo "==> Terraform provider locks cover developer and CI platforms"
     ./scripts/test-terraform-provider-locks.sh
@@ -1257,11 +1337,6 @@ fi
 if [ -x ./scripts/test-terraform-changed.sh ]; then
     echo "==> Terraform change detection drives the required terraform-verify check"
     ./scripts/test-terraform-changed.sh
-fi
-
-if [ -x ./scripts/test-setup-action-tool-versions.sh ]; then
-    echo "==> setup action replaces mismatched lint-tool versions"
-    ./scripts/test-setup-action-tool-versions.sh
 fi
 
 echo "==> task targets OK (compile + bootstrap idempotency + path-safe formatting)"

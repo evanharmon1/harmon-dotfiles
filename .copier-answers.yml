@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier
-_commit: 8e0616af17cd18a61edd944b6f7b68c47183781f
+_commit: df9f48584054d8d1fc2be26fd1d44bfda3fdc719
 _src_path: https://github.com/evanharmon1/harmon-init
 author_email: evan@evanharmon.com
 author_first_name: Evan
@@ -25,6 +25,7 @@ github_remote_create: false
 include_ansible: false
 include_terraform: false
 license: mit
+notification_channel: none
 obsidian_project_add: false
 organization: Harmon Lab
 organization_email: evan@evanharmon.com
@@ -49,6 +50,7 @@ use_codex_review: true
 use_foreman: false
 use_gemini_code_assist: true
 use_greptile: false
+use_pushover: false
 use_release_please: true
 use_shared_agents: true
 use_skills_sync: true

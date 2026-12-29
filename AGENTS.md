@@ -260,6 +260,30 @@ Binding on every stage, skill, and harness, whatever rigor resolved:
   `[gates]` names them (`verify` for a code push, `check` for a docs-only one,
   `security:secrets` always, `security` before the draft PR); the `pre-push`
   hook runs what it can, otherwise run them yourself. `task ci` stays on demand.
+  Once the issue's `[rounds.*].full_gate_runs` budget is spent, an agent
+  pushing its own fix may use the lighter gate if the last full gate was green.
+  On a clean tree run `[gates].round_docs`, targeted tests for the touched
+  files, then `[gates].secret_scan`. This requires distinct `round_docs` and
+  `round_code` targets, no base merge, and required PR CI that will run the
+  full gate on that exact head. Name the last full gate's commit and what
+  changed since in the PR body.
+  After a red full gate with no budget left, `[gates].after_red_full_gate`
+  defaults to `ask` (stop and ask the operator). With `lighter-gate`, the agent
+  may use the lighter gate under the same conditions only after identifying
+  and fixing the cause and naming the red run, its commit and what changed
+  since in the PR body. The full gate stays red until required CI runs it.
+  Under `lighter-gate`, that does not hold the lane: the stages up to the
+  draft PR go on as after a green full gate, and later fixes the agent pushes
+  itself use the same lighter gate. The handoff check still requires that CI
+  green on the exact head.
+  The operator may override either way for one run. Disclose this in the PR
+  body as an off-default resolution. Vendored stage skills and push tools that
+  still stop after a red full gate follow this setting only once they read it.
+  Once the budget is spent, an indeterminate full gate (a hang, a killed run
+  or a run with no exit line) stops the lane under either setting.
+  With budget left, the lane may run the full gate again.
+  Other code pushes with no budget left, including those through the review
+  stage's push broker, require the full gate or must stop and ask the operator.
   A head move GitHub makes at your request (the catch-up below) authors no
   bytes; the handoff check's CI condition on the new head governs it instead.
 - **Catch a behind PR up on the server, at the gate.** When the base merges
@@ -523,9 +547,15 @@ output is collapsed and does not count), always in this shape:
 | **Next** | fix P1 → `task verify` → ⚔️ challenge round 3 |
 
 Stage glyphs: 🔨 implement · 🧪 verify · ⚔️ challenge · 🔍 review · 🛡️ security ·
-🏗️ ci · 🚢 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
+🏗️ ci · 🧩 integrate. Status glyphs: ✅ clean/green · 🔴 P0/P1 open · 🟡 P2 deferred ·
 ⚪ P3 noted · ⏳ waiting on CI or a reviewer · ⛔ blocked/escalating · 🏁 stage
-converged — one glyph, one meaning, so a reader can tell the state at a glance
+converged. Lane and PR glyphs: 👤 needs the operator · ❓ question waiting on the
+operator · 🚀 merge-ready · 📦 parked · 📝 draft PR · 💤 quiet past the stall
+threshold · ⏰ past deadline · 🔁 behind base · 🔧 fix round in progress · 💬
+review thread awaiting a reply · 🧊 held by a limit (gate concurrency, capacity)
+· ♻️ review verdict carried to a new head · 🪫 usage limit reached (🔋 where 🪫
+does not render) · 🎉 merged. 🟩 🟨 🟥 are reserved for file overlap and mean
+nothing else. One glyph, one meaning, so a reader can tell the state at a glance
 without parsing prose. `Stage` names the stage and, for a capped one, its round
 as **`round n/cap`** against the `.devflow.toml` cap that bounds *that* work —
 challenge, review, integration (Codex re-review cycles), and remediation
@@ -558,7 +588,7 @@ never 🏁 converged.
 
 **Rigor and strategy are resolved from `.devflow.toml`, not restated here.**
 Rigor selects a `[rigor.<level>]` profile, which points to a `[rounds.*]`
-policy and `[breadth.*]` envelope and supplies all five role-tier choices.
+policy and `[breadth.*]` envelope and supplies a profile tier for each of the five roles.
 Strategy selects a `[strategy.*]` topology. Resolve explicit operator input,
 then trusted issue labels, then `default_rigor` / `default_strategy`;
 use the reader's built-in fallback only when the policy file is absent. Read
@@ -588,8 +618,14 @@ back to `default_strategy` with a warning rather than guessing. A
 than guessed at.
 
 The selected `[rounds.*]` table supplies independent `challenge`, `review`,
-`integration`, and `remediation` ceilings plus `min_rounds` and the run's
-wall-clock ceiling. Challenge and review bound confidence passes;
+`integration`, and `remediation` ceilings plus `min_rounds`, the run's
+wall-clock ceiling, and an optional `full_gate_runs` ceiling (integer `1..100`;
+absent = unbounded). `[gates]` supplies the round/pre-PR target names,
+`docs_only_paths`, and an optional slate-wide `max_concurrent_full_gates`
+ceiling (integer `1..100`; absent = unbounded). The merge-base rule governs
+both limits and `[gates].after_red_full_gate`, which controls whether a fix
+may proceed after a failure. A red full gate stays red. Required CI checks
+on the PR remain authoritative. Challenge and review bound confidence passes.
 `integration` bounds current-head Codex review cycles; `remediation` bounds
 integration-stage fix pushes. A server-side catch-up (update-branch) is not a
 fix push and spends no `remediation` round, though it still owes `carry` or a
@@ -636,7 +672,10 @@ unqualified operator tier instruction targets the implementer, and
 `tier:<role>:<value>` targets one of those five roles. An unqualified
 `tier:<value>` label is not a role override: it is the issue's stored Tier, a
 cache of the derived Tier, or the pinned Tier when `tier:pinned` is also
-present. Resolve role-label conflicts on `tier_order`, disclose every
+present. The implementer tier is the first of: an operator tier instruction, the
+pinned Tier, a `tier:implementer:*` label, the derived Tier, the resolved rigor
+profile's tier. Choosing a rigor never displaces the derived Tier, except in a
+vendored reader from before harmon-devkit#2054. Resolve role-label conflicts on `tier_order`, disclose every
 off-profile choice, and never silently change model family or vendor.
 
 **When the change under review edits `.devflow.toml`, `agent-registry.json`,
@@ -681,6 +720,19 @@ incompatibility: report it and stop rather than substituting another topology
 or widening the envelope. Council additionally requires distinct model
 families when its table says so; the resolver and registry decide whether the
 configured pool can satisfy that constraint.
+
+**Session defaults live in `[session_defaults]`.** This optional `.devflow.toml`
+table holds repository-level defaults for the start-of-session `/orchestrate`
+intake (dispatch order, slot refill, mid-session additions, usage-limit
+behavior, follow-up filing, additive always-ask triggers, lane permission
+prompts, escalation channel, post-merge teardown, retro, and status board
+cadence and style; see [`docs/guides/devflow.md`](docs/guides/devflow.md)).
+Every key is optional and resolves to its documented default when omitted. An
+operator's per-slate answer overrides the policy default and is disclosed as an
+off-default resolution in the PR body; the session end condition is a per-slate
+answer with slate done as the default, not a policy key. No value in
+`[session_defaults]` may disable a deterministic gate, a handoff-check
+condition, a policy-required follow-up filing, or a mandatory human approval.
 
 **Announce the resolved profile on entering the loop.** Include rigor and
 source; the selected rounds policy's challenge, review, integration,
@@ -959,7 +1011,8 @@ nothing waits on it.
 3. Fix only confirmed findings; add or improve regression tests where
    appropriate.
 4. Explain why any rejected finding is incorrect or irrelevant.
-5. Re-run `task verify` (and the other relevant gates) after fixes.
+5. Re-run the round gate (`task verify`, or the lighter gate where the
+   spent-budget rule above permits it) and the other relevant gates after fixes.
 6. Post the stage ledger for the round (§ "Stage Ledger"), then finish the
    round with an adjudication table — at minimum finding →
    reviewer priority → **adjudicated** priority → classification → evidence →

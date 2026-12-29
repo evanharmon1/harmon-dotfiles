@@ -335,7 +335,7 @@ above.
 | **Impact** | minimal, low, medium, high, massive | AI or human | yes | issue field | `impact:*` label |
 | **Risk** | trivial, low, medium, high, critical | AI or human | yes | issue field | `risk:*` label |
 | **Complexity** | xs, s, m, l, xl | AI or human | yes | issue field | `complexity:*` label |
-| **Tier** | local, economy, standard, frontier, apex | derived from Risk × Complexity; a human may pin it | no — a cache | `tier:*` label | `tier:*` label |
+| **Tier** | micro, economy, standard, frontier, apex | derived from Risk × Complexity; a human may pin it | no — a cache | `tier:*` label | `tier:*` label |
 | **Priority** | urgent, high, medium, low | human only | no, but the Agent queue requires it | issue field (GitHub's built-in) | `priority:*` label |
 | **Priority (AI)** | p0, p1, p2, p3, p4 | agent or human, as a suggestion | no | issue field | `priority-ai:*` label |
 | **Effort** | 1, 2, 3, 5, 8, 13, 20 | human only, and only on a human task | no | issue field | `effort:*` label |
@@ -409,7 +409,7 @@ a reading that is not in one of them.
 | | `m` | moderate; several components and some design choices |
 | | `l` | large; cross-cutting, with real design and wide verification |
 | | `xl` | very large or uncertain; likely to grow or need splitting |
-| **Tier** | `local` | work a small self-hosted model can do, possibly slowly |
+| **Tier** | `micro` | smallest qualified model, wherever it runs; escalation allowed |
 | | `economy` | cheapest qualified hosted model first; escalation allowed |
 | | `standard` | reliable general-purpose coding model first |
 | | `frontier` | opus-class heavyweights; no warm-up on weaker models |
@@ -494,12 +494,12 @@ rewrites. On an unpinned issue with Risk and Complexity set, the reconciler
 tier label. Before that first write, add `tier:pinned` to each open issue
 whose hand-set tier label you want to keep.
 
-In execution-policy resolution the order is: an operator instruction, then the
-pinned Tier, then `rigor:*` and `tier:<role>:*`, then the derived Tier, then
-`default_rigor`. The pinned and the derived Tier set the **implementer** tier
-only; the other role tiers come from the resolved rigor profile. A
-`tier:<role>:*` label is a role override, not the issue's Tier (see
-[Labels](#labels)).
+In execution-policy resolution the implementer tier is the first of: an operator
+tier instruction, the pinned Tier, a `tier:implementer:*` label, the derived
+Tier, the resolved rigor profile's tier. Choosing a rigor never displaces the
+derived Tier. The pinned and the derived Tier set the **implementer** tier only;
+the other role tiers come from the resolved rigor profile. A `tier:<role>:*`
+label is a role override, not the issue's Tier (see [Labels](#labels)).
 
 ### The Agent queue
 
@@ -540,6 +540,12 @@ says where the operator steps are.
 - **`tier:adaptive`** has no rung on the Tier scale. Remove the label from every
   issue, pull request and discussion that carries it, and an issue then
   resolves through its derived Tier.
+- **`tier:local` and the five `tier:<role>:local` labels** are renamed to
+  `tier:micro` and `tier:<role>:micro` (ADR 2026-12-20). The bottom rung names
+  a capability, the smallest qualified model, independent of where the model
+  runs; `local` stays a deprecated alias that readers resolve as the bottom
+  rung, with a warning, until the alias is removed (#2299). See
+  [Renaming the bottom Tier rung](#renaming-the-bottom-tier-rung).
 - **A hand-managed `needs-triage` or Tier.** Both are derived now (`needs-triage`
   is added at filing, then maintained). A human who wants a different Tier pins
   it, and an existing repository pins any
@@ -744,7 +750,15 @@ the taxonomy table below is generated from) and the starter set is created by
   (it is provisioned but unused). The [harmon-devkit label transition table](https://github.com/evanharmon1/harmon-devkit/blob/3b23072e279bbede7ea7aa431ad307b251a01e9d/docs/dev-loop/label-lifecycle.md)
   documents its intended lifecycle.
 - **Workflow** — transient triage and PR states; `blocked` is the external-blocker
-  flag described above
+  flag described above. `fixing` and `verifying` show what an active agent run is
+  doing now, and go with the stage labels below
+- **Stage** — the furthest Dev Loop stage an active agent run has reached
+  (`stage:*`, at most one). The `dev-flow-support` skill, where vendored, derives it,
+  `fixing` and `verifying` from the run record, writes them to the issue and its
+  open delivery PRs, and clears them at handoff or when the run ends. They mostly
+  display status, but `stage:integration` also holds back dispatch: an
+  orchestrator does not start an issue that carries it and has no lane in the
+  slate. Don't set them by hand
 - **Layer** — which stack slice the change lives in
 - **Domain** — which product capability the work serves (the *problem* space).
   Domain values are per-repository vocabulary — grow them from your product's
@@ -759,7 +773,8 @@ the taxonomy table below is generated from) and the starter set is created by
   rather than leaving it implicit
 - **Rigor** — the primary depth/effort/budget axis: which `[rigor.*]` profile
   in [`.devflow.toml`](../.devflow.toml) an agent works the issue under — a
-  rounds policy, five role tiers, and a breadth envelope together
+  rounds policy, a profile tier for each of the five roles, and a breadth
+  envelope together
   ([docs/guides/devflow.md](guides/devflow.md); AGENTS.md, "Rigor and
   strategy are resolved, not stated here"). An agent reads it and never
   self-applies one. It is advisory rather than an authenticated gate: nothing
@@ -784,8 +799,10 @@ the taxonomy table below is generated from) and the starter set is created by
   `tier:reviewer:<value>` / `tier:challenger:<value>` /
   `tier:integrator:<value>` is a role override — advisory, human-written, and
   inert until a consumer resolves it under its own trust model — and targets
-  exactly the role it names. Absent any override, all five roles come from the
-  resolved rigor level. All 25
+  exactly the role it names. Absent any override, the implementer's
+  tier follows the order in
+  [The Tier: derivation and pin](#the-tier-derivation-and-pin); the other four
+  roles take theirs from the resolved rigor level. All 25
   scoped values (5 roles × 5 concrete tiers) are **provisioned** like every
   other tier value, not created on demand.
 
@@ -880,6 +897,55 @@ record. Remove the label from every issue, pull request and discussion that
 carries it (an issue then resolves through its derived Tier), then rerun
 `--prune`, which offers the now-unassociated label for deletion.
 
+#### Renaming the bottom Tier rung
+
+The six labels `tier:local`, `tier:orchestrator:local`, `tier:implementer:local`,
+`tier:challenger:local`, `tier:reviewer:local` and `tier:integrator:local` are
+renamed to their `micro` spellings. Rename each **in place**, before the first
+provisioning run at the release that ships `micro`, so every issue and pull
+request keeps its association and nothing is relabeled:
+
+```bash
+for old in tier:local tier:orchestrator:local tier:implementer:local \
+  tier:challenger:local tier:reviewer:local tier:integrator:local; do
+  gh label edit "$old" --repo <owner/repo> --name "${old%:local}:micro"
+done
+```
+
+Where provisioning has already run and both spellings exist, move the
+associations with guarded maintenance instead, one `--migrate` per live source:
+`--prune --migrate tier:local=tier:micro` and, for each role,
+`--migrate tier:<role>:local=tier:<role>:micro`. Each retired spelling is
+accepted only with its `micro` twin as the destination; any other destination is
+refused. During the alias window the reconciler also collapses an unpinned issue
+carrying both `tier:local` and `tier:micro` to the spelling the repository's
+`.devflow.toml` declares, writing that spelling before it removes the other.
+
+#### Renaming the review and integration areas
+
+`area:review` (was `area:gauntlet`) and `area:integration` (was `area:shepherd`)
+name the code of those Dev Loop stages. Where a pull request stands is
+`stage:integration` or `needs-review`; external services are `layer:integration`.
+
+1. Look at the issues and pull requests that carry each of these four names. If
+   one means something else here, leave it alone and give the registry entry
+   another value.
+2. Rename each old label in place, in the same sitting as merging the new
+   registry and before `task setup:github-labels`. The scheduled classification
+   job marks issues with an unknown area as untriaged. Setup, or a
+   `standardize-repo` update before its pull request, creates the new names and
+   blocks the rename; then use step 3.
+
+   ```bash
+   gh label edit area:gauntlet --repo <owner/repo> --name area:review
+   gh label edit area:shepherd --repo <owner/repo> --name area:integration
+   ```
+
+3. Where both names exist, use guarded maintenance: `--prune` with
+   `--migrate area:gauntlet=area:review` and
+   `--migrate area:shepherd=area:integration`. After either step, edit the
+   `Collector scope:` line of open P3 collectors naming an old area.
+
 **Fixed legacy mappings are authoritative.** Use the association-migration path
 for these fixed sources: `agent:claude-code` → `claim:claude`,
 `agent:codex` → `claim:gpt`, `agent:gemini-cli` → `claim:gemini`, `agent:kimi-k2` → `claim:kimi`,
@@ -953,7 +1019,7 @@ stop work:
 | Family | Triggers execution? | How the consumer establishes trust |
 |---|---|---|
 | the Claude Actions workflows | **no** — labels trigger nothing at all | Execution starts only on an explicit `@claude` mention naming `plan`, `implement`, or `review`, from a login on the workflow's sender allowlist. The allowlist is enforced in the job `if:` and re-asserted in a token-free step *before* any credential is minted |
-| `claim:*` (and legacy `agent:*`) | **no** — read as a gate, not a trigger | Those workflows refuse to start on a target that already carries one. No actor check is needed for a signal that can only *withhold* execution: the worst outcome is a visible, reversible refusal |
+| `claim:*` (and legacy `agent:*`) | **no** — read as a gate, not a trigger | The plan and implement workflows refuse to start on a target that already carries one; the review workflow runs and leaves it alone. No actor check is needed for a signal that can only *withhold* execution: the worst outcome is a visible, reversible refusal |
 | `autorelease: *` | **no** | release-please writes them on its own release PRs and reads only what it wrote; nothing dispatches from one |
 | everything else | **no** | human-facing facets, read by people and saved views |
 
@@ -1048,6 +1114,9 @@ deliberately leaves it alone.
 | `parked` | the orchestrator after the handoff check | humans and the merge queue | provisioned; inert | draft delivery PR waiting behind the queue head; removed when promoted, blocked, merged or closed |
 | `merge-ready` | the orchestrator after the live handoff check | humans and the merge queue | provisioned; inert | promoted queue-head delivery PR; removed when its handoff check is invalidated, or the PR merges or closes |
 | `needs-review` | agents tracking review work they still owe | humans, the review list; the agent queue, which excludes it | provisioned; inert | added when an agent owes review work on the issue's delivery PR; removed when it owes none (handoff to a human for review or merge), when review pulls work back into fix rounds (the claim takes over), when the issue closes, or when the delivery PR ends (merged into any branch or closed unmerged) |
+| `fixing` | dev-flow-support stage-labels.mjs after a recorded transition | humans, the Triage view | provisioned; inert | derived from the current recorded transition; removed at handoff or terminal close |
+| `verifying` | dev-flow-support stage-labels.mjs after a recorded transition | humans, the Triage view | provisioned; inert | derived from the current recorded transition; removed at handoff or terminal close |
+| `stage:{implement,challenge,review,security,integration}` | dev-flow-support stage-labels.mjs after the record commits; reconcile repairs lag | humans and lifecycle audit | provisioned; inert | fix rounds retain the furthest stage; removed at handoff or terminal close |
 | `bug`, `feature`, `task`, `research` | the issue forms on personal-account repos; humans or agents at triage | humans, saved views | provisioned; inert | durable classification — org repos use native issue Type and no work-type label |
 | `documentation` | GitHub ships it at repo creation; humans or agents apply it at triage | humans, saved views | not provisioned — a GitHub repo-creation default adopted into the work-type vocabulary | durable classification — org repos use native issue Type and no work-type label |
 | `question` | GitHub ships it at repo creation; humans or agents apply it at triage | humans, saved views | not provisioned — a GitHub repo-creation default adopted into the work-type vocabulary | durable classification — org repos use native issue Type and no work-type label |
@@ -1055,18 +1124,30 @@ deliberately leaves it alone.
 | `enhancement` (**retired**) | nobody — replaced by `feature` | humans, saved views | retired — the GitHub repo-creation default this vocabulary replaces with `feature`; never provisioned | use guarded `--prune` with `--migrate enhancement=feature` |
 | `layer:{ui,logic,data,integration,infra,none}` | humans or agents, at triage | humans, `gh issue list --label` | provisioned; inert | durable classification; the label family is the only surface — there is no paired project field; `layer:none` records that the axis does not apply |
 | `domain:{shell,terminal,ai-tools,git,provisioning,dev-workflow,platform,none}` | humans or agents, at triage | humans, `gh issue list --label` | provisioned; inert | durable classification; the label family is the only surface — there is no paired project field; `domain:none` records that the axis does not apply |
-| `area:{ci,docs,deps,build,tests,tasks,release,pm,skills,gauntlet,chezmoi,zsh,bash,claude,codex,gemini,opencode,llm-cli,ghostty,karabiner,starship,git,brew,mackup,agents-md,specs,none}` | humans or agents, at triage | humans, `gh issue list --label` | provisioned; inert | durable classification; area = solution space, domain = problem space, layer = stack slice; `area:none` records that the axis does not apply |
+| `area:{ci,docs,deps,build,tests,tasks,release,pm,skills,review,integration,chezmoi,zsh,bash,claude,codex,gemini,opencode,llm-cli,ghostty,karabiner,starship,git,brew,mackup,agents-md,specs,none}` | humans or agents, at triage | humans, `gh issue list --label` | provisioned; inert | durable classification; area = solution space, domain = problem space, layer = stack slice; `area:none` records that the axis does not apply |
+| `area:gauntlet` (**retired**) | nobody — renamed | humans, `gh issue list --label` | retired — renamed to `area:review`, after the stages it covers | rename the label in place to `area:review`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:gauntlet=area:review` |
+| `area:shepherd` (**retired**) | nobody — renamed | humans, `gh issue list --label` | retired — renamed to `area:integration`, after the stage it covers | rename the label in place to `area:integration`, in the same sitting as merging the change that brings the new names and before anyone runs `task setup:github-labels`; where both already exist, use guarded `--prune` with `--migrate area:shepherd=area:integration` |
 | `impact:{minimal,low,medium,high,massive}` | humans or agents, at triage or filing — agent-authored issues arrive with it set | humans, saved views | provisioned; **advisory** — a required axis for triaged; arms nothing | durable classification; required for an issue to count as triaged |
 | `risk:{trivial,low,medium,high,critical}` | humans or agents, at triage or filing — agent-authored issues arrive with it set | humans, saved views; the Tier derivation (Risk × Complexity) | provisioned; **read by agents** — an input to the derived Tier (Risk × Complexity); arms nothing | durable classification; required for triaged; whoever changes it re-derives the Tier in the same write |
 | `complexity:{xs,s,m,l,xl}` | humans or agents, at triage or filing — agent-authored issues arrive with it set | humans, saved views; the Tier derivation (Risk × Complexity) | provisioned; **read by agents** — an input to the derived Tier (Risk × Complexity); arms nothing | durable classification; required for triaged; whoever changes it re-derives the Tier in the same write |
 | `priority:{urgent,high,medium,low}` | humans only — an agent never sets or changes it | humans, saved views; the agent queue (an issue with no Priority is not queued) | provisioned; **advisory** — orders the agent queue; arms nothing | set by a human when ranking the work; changed as priorities move |
 | `priority-ai:{p0,p1,p2,p3,p4}` | agents or humans — the AI's suggestion, never required; a review finding filed as an issue carries its adjudicated badge (P0→p0, P1→p1, P2→p2, P3→p3; nothing from a review maps to p4) | humans, saved views; the effective priority, which is the human `priority` when set and else this suggestion; in the agent queue it only orders issues within a `priority` rung and admits nothing | provisioned; **advisory** — the AI's suggestion, overridden by the human `priority` family; arms nothing | written by an agent or human when classifying or filing the issue; changed as the AI learns more; the human `priority` overrides it without clearing it |
 | `effort:{1,2,3,5,8,13,20}` | humans only, on a human task — agent work carries Complexity instead | humans, saved views | provisioned; **advisory** — a human estimate; arms nothing | set by a human when estimating a human task; agent issues never carry it |
-| `rigor:{cursory,light,standard,thorough,deep,forensic}` | humans, at triage — **never an agent on itself** | agents, when entering the Dev Loop | provisioned; **read by agents** — selects a rounds policy, five role tiers, and a breadth envelope; arms nothing | set when the default rigor is wrong for the change; survives the work |
-| `tier:{local,economy,standard,frontier,apex}` | agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned` | humans and agents — the issue's derived (or pinned) Tier, an input to the implementer tier; models are classified in `agent-registry.json` (ADR 2026-09-30) | provisioned; **read by agents** — a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing | a materialized cache — rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present |
+| `rigor:{cursory,light,standard,thorough,deep,forensic}` | humans, at triage — **never an agent on itself** | agents, when entering the Dev Loop | provisioned; **read by agents** — selects a rounds policy, a profile tier for each of the five roles, and a breadth envelope; arms nothing | set when the default rigor is wrong for the change; survives the work |
+| `tier:{micro,economy,standard,frontier,apex}` | agents, in the write that sets Risk or Complexity, and the GitHub Actions reconciler; humans may set one, and pin it with `tier:pinned` | humans and agents — the issue's derived (or pinned) Tier, an input to the implementer tier; models are classified in `agent-registry.json` (ADR 2026-09-30) | provisioned; **read by agents** — a pin outranks the derived Tier and both rank below an operator instruction; resolved against `.devflow.toml`'s `tier_order`; arms nothing | a materialized cache — rewritten whenever Risk or Complexity changes and by the scheduled reconciler (daily on personal-account repositories, monthly on organization ones), recomputed by readers when absent; never rewritten while `tier:pinned` is present |
 | `tier:pinned` | humans only, from the GitHub UI, together with setting the Tier | agents and automation — a pinned Tier is never rewritten | provisioned; **provenance-checked** — an interactive session confirms a pin the operator has not authorized, and unattended automation honors one only after verifying who applied it (ADR 2026-09-30 D5) | added with the Tier value; removed to hand the Tier back to derivation; a human pinning a different tier replaces the existing Tier label first, since two tier values at once is a conflict for the reader to resolve, never one a writer creates |
 | `tier:adaptive` (**retired**) | nobody — retired 2026-10-01 | humans — retired, see the derived Tier (`tier:<value>`) | retired — no rung on the Tier scale (ADR 2026-09-30 D8); never provisioned | remove the label from each issue — it then resolves through its derived Tier — then use guarded `--prune` |
-| `tier:orchestrator:local`, `tier:orchestrator:economy`, `tier:orchestrator:standard`, `tier:orchestrator:frontier`, `tier:orchestrator:apex`, `tier:implementer:local`, `tier:implementer:economy`, `tier:implementer:standard`, `tier:implementer:frontier`, `tier:implementer:apex`, `tier:reviewer:local`, `tier:reviewer:economy`, `tier:reviewer:standard`, `tier:reviewer:frontier`, `tier:reviewer:apex`, `tier:challenger:local`, `tier:challenger:economy`, `tier:challenger:standard`, `tier:challenger:frontier`, `tier:challenger:apex`, `tier:integrator:local`, `tier:integrator:economy`, `tier:integrator:standard`, `tier:integrator:frontier`, `tier:integrator:apex` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
+| `tier:local` (**retired**) | nobody — renamed | readers still resolve it as the bottom rung during the alias window | retired — renamed to `tier:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:local=tier:micro` |
+| `tier:orchestrator:micro`, `tier:orchestrator:economy`, `tier:orchestrator:standard`, `tier:orchestrator:frontier`, `tier:orchestrator:apex` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
+| `tier:orchestrator:local` (**retired**) | nobody — renamed | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | retired — renamed to `tier:orchestrator:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:orchestrator:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:orchestrator:local=tier:orchestrator:micro` |
+| `tier:implementer:micro`, `tier:implementer:economy`, `tier:implementer:standard`, `tier:implementer:frontier`, `tier:implementer:apex` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
+| `tier:implementer:local` (**retired**) | nobody — renamed | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | retired — renamed to `tier:implementer:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:implementer:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:implementer:local=tier:implementer:micro` |
+| `tier:reviewer:micro`, `tier:reviewer:economy`, `tier:reviewer:standard`, `tier:reviewer:frontier`, `tier:reviewer:apex` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
+| `tier:reviewer:local` (**retired**) | nobody — renamed | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | retired — renamed to `tier:reviewer:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:reviewer:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:reviewer:local=tier:reviewer:micro` |
+| `tier:challenger:micro`, `tier:challenger:economy`, `tier:challenger:standard`, `tier:challenger:frontier`, `tier:challenger:apex` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
+| `tier:challenger:local` (**retired**) | nobody — renamed | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | retired — renamed to `tier:challenger:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:challenger:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:challenger:local=tier:challenger:micro` |
+| `tier:integrator:micro`, `tier:integrator:economy`, `tier:integrator:standard`, `tier:integrator:frontier`, `tier:integrator:apex` | humans, at triage or planning — never an agent on itself | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | provisioned; **advisory** — resolved against `.devflow.toml`'s `tier_order`; arms nothing | set when one role's tier should differ from the rigor's own profile; strongest-wins per role |
+| `tier:integrator:local` (**retired**) | nobody — renamed | humans and agents — targets exactly the role it names; models are classified in `agent-registry.json` (ADR 2026-08-16/2026-08-24), unlike the unqualified `tier:<value>`, which is the issue's stored Tier rather than a role override | retired — renamed to `tier:integrator:micro` (ADR 2026-12-20); never provisioned | rename the label in place to `tier:integrator:micro` before the first provisioning run at this release; where both already exist, use guarded `--prune` with `--migrate tier:integrator:local=tier:integrator:micro` |
 | `method:{oneshot,plan,plan-approved,orchestrate,council,human-led}` (**retired**) | nobody — renamed to strategy:* | humans — retired, see `strategy:*` | retired — execution topology renamed to the `strategy` family; never provisioned | migrate each with guarded `--prune` and repeatable `--migrate method:<v>=strategy:<v>` |
 | `strategy:{oneshot,plan,plan-approved,orchestrate,council,human-led}` | humans, at triage or planning — never an agent on itself | agents, when entering the Dev Loop — Foreman does not consume it yet (out of scope here) | provisioned; **read by agents** — selects an execution topology, arms nothing | set when the default strategy is wrong for the change; survives the work |
 | `suggest:<family>` (**retired**) | nobody — superseded by the derived Tier | humans — retired, see `tier:*` | retired — superseded by the derived Tier; never provisioned and no longer rendered from the agent registry | remove the label from each issue — it then resolves through its derived Tier — then use guarded `--prune` (no `--migrate`: nothing replaces a family suggestion one-to-one) |
@@ -1115,20 +1196,32 @@ dispatch".
 Each entry under a family's `models` is a model **line**, not a release. The
 line `slug` names the product (`opus`, `flash`, `coder-plus`) and stays the
 same across releases, so it never embeds a version — `validate-agent-registry`
-rejects a slug segment such as `5`, `v4` or `k3`. The releases live in the
-line's `versions` list, newest first. Each version has its own `slug` (`5.5`,
-`3.8`), a `display_name`, and a `retired` flag. A line has exactly one current
-(non-retired) version, and it is listed first. Exactly one, not "at most one":
-a line with no current version would still lend its tier to the policy
-readers. Older releases stay as retired entries, for the record. "Newest
-first" is checked: slugs are split into components on `.` and `-` and compared
+rejects a slug segment such as `5`, `v4` or `k3`. The
+line's optional `cli_ids` map records exact model identifiers by harness slug.
+Broker harnesses search the entire map. Several harnesses may use the same
+identifier for one line, but two lines cannot share an identifier.
+Omit any entry whose identifier is unknown.
+
+Each entry in `versions` has a `slug` (`5.5`, `3.8`), a `display_name`, and a
+`status`. A `current` release is in use. A `superseded` release has a successor
+and remains available from the vendor. A `retired` release is no longer offered.
+Keep all three in the history. Several versions can be current, and the first
+version must be current.
+
+When standardizing a repository with custom versions, replace `"retired": false`
+with `"status": "current"`. For `"retired": true`, add `"status": "retired"`
+and keep `"retired": true` on each retired release until the pinned skills read
+`status` for retry decisions. The validator requires this flag on retired
+releases. For current and superseded releases, omit it or set it to `false`.
+
+List releases newest first. The validator splits slugs on `.` and `-` and compares them
 left to right, numerically when both components are numbers (`3.10` is newer
 than `3.9`), and otherwise as strings. A slug that runs out of components first
 is the older one (`3` before `3.1`). Model-level claim labels derive from the line slug, so
 `claim:gemini:flash` keeps its meaning as Flash moves from 3.8 to its next
 release.
 
-The line's `tier` is the tier of its current version. The policy readers
+The line's `tier` is the tier of its current versions. The policy readers
 reason about tiers per line (which tiers a family can reach), so a version may
 carry its own `tier` only once it is retired, as history. This rule has a
 deliberate consequence when a line shifts tiers across releases. Gemini's 3.7
@@ -1140,15 +1233,16 @@ no longer reaches `economy`**. Per-version current tiers would need reader
 support. That is tracked in
 [harmon-devkit#1268](https://github.com/evanharmon1/harmon-devkit/issues/1268).
 
-Each harness declares the reasoning `efforts` it accepts. The list is drawn
-from the registry-wide `effort_ladder` and kept in ladder order. Effort belongs
-to the harness, not the model. The list holds the levels the harness is verified
-to accept — for a provider-rewired wrapper, for the models its launcher resolves.
-A level documented only
-for a model the harness does not resolve is not recorded. An empty list means
-no separate, verified effort
-setting is recorded. Numeric token budgets and on/off switches are not mapped
-onto the ladder, and aliases that collapse onto another level add no rung.
+Each harness lists the reasoning `efforts` it accepts. A version can also list
+the levels it supports. Both lists draw from the registry-wide `effort_ladder`
+in ladder order, without repeats. A version's optional `default_effort` must
+be on the ladder and, when the version lists `efforts`, in that list. Omit
+either version field when its value is unknown.
+
+An empty harness list means no separate effort setting has been verified.
+For a provider wrapper, record only levels verified for models the launcher
+resolves. Numeric token budgets and on/off switches have no ladder mapping.
+Aliases that collapse onto another level add no rung.
 
 The provider documentation below was checked on **2026-10-10**. The existing
 `claude-code` and `claude-code-action` lists remain as previously verified.
@@ -1202,9 +1296,10 @@ unverified for the models their wrappers resolve:
   reasoning to this model; [LM Studio's Messages documentation](https://lmstudio.ai/docs/developer/anthropic-compat)
   establishes no effort levels for it. Keep `[]` for this configuration.
 - **`antigravity`**: the Antigravity CLI (`agy`) exposes `low`, `medium`,
-  `high`, and `xhigh` (`max` is not offered). Only `hydrogen` accepts `xhigh`,
-  and the registry's flat harness list cannot express per-model exclusions, so
-  the harness declares all four and `agy` rejects `xhigh` for other models.
+  `high`, and `xhigh` (`max` is not offered). Only `neon`, `helium`, and
+  `hydrogen` accept `xhigh`, and the registry's flat harness list cannot
+  express per-model exclusions, so the harness declares all four and `agy`
+  rejects `xhigh` for other models.
 - **`copilot-cli`**: GitHub's [CLI command reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
   documents `--effort` / `--reasoning-effort`: `low`, `medium`, `high`,
   `xhigh`, `max`, subject to the selected model.
@@ -1262,10 +1357,12 @@ The Claude, GPT and Qwen line slugs did not change.
 
 #### The implementer record
 
-Which model implemented an issue is recorded as four values, all drawn from
-`agent-registry.json` (harmon-devkit#1262, decided 2026-10-04):
+Which model implemented an issue is recorded as four values
+(harmon-devkit#1262, decided 2026-10-04). They come from `agent-registry.json`
+when it lists the model. A model it does not list yet is recorded too, with a
+disclosure in the pull request body:
 
-| Value | Label | Issue field (organization) | Source in the registry | Example |
+| Value | Label | Issue field (organization) | Registry source, when listed | Example |
 | --- | --- | --- | --- | --- |
 | Model family | `model-family:<family>` | Model family | a family `slug` | `claude` |
 | Model | `model:<line>` | Model | a model line `slug` | `opus` |
@@ -1298,12 +1395,23 @@ Which model implemented an issue is recorded as four values, all drawn from
 - **Provisioned from the registry, history included.** Every family slug,
   every model line slug and every version slug is provisioned once. A slug
   shared by several families or lines (the `flash` line, the `5.5` version)
-  becomes a single label or option. Retired versions stay provisioned, so an
-  issue implemented by a model that has since been retired keeps a value that
-  still exists. On an organization a new version is appended as an option.
+  becomes a single label or option. Its status can differ by line, so the
+  table below shows status per release and the label stays neutral. Superseded
+  and retired versions keep their labels and options. On an organization a
+  new version is appended as an option.
   Every existing option is sent back with its id, because GitHub clears the
   value on every issue holding an option that is re-sent without one. So
   assigned values survive, and no option is ever removed.
+- **A model the registry does not list is still recorded**, and the pull
+  request body discloses it. An unlisted version takes the tier of its model
+  line. An unlisted family or line needs a tier declared by the operator, and
+  the disclosure marks it **unverified**. Where the values are labels, the
+  record creates the missing label, and
+  `./scripts/setup-github-labels.sh --repo <owner/repo> --report-unregistered`
+  lists it until the registry does. On an organization, an owner adds the
+  missing field option by hand, because `task setup:github-issue-fields` adds
+  only what the registry lists. The vendored `implement` skill states the exact
+  conditions.
 
 The code that *writes* these values at implement or claim time belongs to the
 vendored skills (harmon-devkit#1269 and #1262). This repository only
@@ -1314,18 +1422,19 @@ provisions the vocabulary.
 
 #### Model families
 
-| Family | Name | Model lines (current version) |
+| Family | Name | Model lines and version status |
 | --- | --- | --- |
-| `claude` | Claude | `fable` 5.2 (retired 5.1), `opus` 5.5, `sonnet` 5.5, `haiku` 5.5 |
-| `gpt` | GPT | `astra` 6.2 (retired 6), `sol` 6.2 (retired 6.1, 5.6), `terra` 6.1 (retired 5.6), `luna` 6 |
-| `mai` | MAI | `code` 2, `thinking` 1, `code-flash` 2 (retired 1.1) |
-| `qwen` | Qwen | `max` 4 (retired 3.8), `coder-plus` 3, `coder` 3, `flash` 3.8, `coder-next` 3, `coder-30b` 3 |
-| `deepseek` | DeepSeek | `flash` 4.1 (retired 4), `pro` 4 |
-| `glm` | GLM | `glm` 5.3 (retired 5.2), `flash` 5.3 (retired 4.7) |
-| `kimi` | Kimi | `k-pro` 3.1, `k` 3 |
-| `minimax` | MiniMax | `m` 3, `flash` 3.1 |
-| `gemini` | Gemini | `carbon` 4, `neon` 4, `argon` 4, `pro` 3.1, `hydrogen` 4, `flash` 3.8 (retired 3.7, 3.6), `flash-lite` 3.5 |
-| `mistral` | Mistral | `large` 4, `medium` 3.5, `small` 4, `devstral-small` 2 |
+| `claude` | Claude | `fable` 5.2 (current), 5.1 (superseded) · `opus` 5.6 (current), 5.5 (superseded) · `sonnet` 5.6 (current), 5.5 (superseded) · `haiku` 5.5 (current) |
+| `gpt` | GPT | `astra` 6.3 (current), 6.2 (superseded), 6 (superseded) · `sol` 6.2 (current), 6.1 (superseded), 5.6 (retired) · `terra` 6.1 (current), 5.6 (retired) · `luna` 6 (current) |
+| `mai` | MAI | `code` 2 (current) · `thinking` 1 (current) · `code-flash` 2 (current), 1.1 (retired) |
+| `qwen` | Qwen | `max` 4 (current), 3.8 (superseded) · `plus` 3.7 (current) · `coder-plus` 3 (current) · `coder` 3 (current) · `flash` 3.8 (current) · `coder-next` 3 (current) · `coder-30b` 3 (current) |
+| `deepseek` | DeepSeek | `flash` 4.1 (current), 4 (retired) · `pro` 4 (current) |
+| `glm` | GLM | `glm` 5.4 (current), 5.3 (superseded), 5.2 (superseded) · `flash` 5.3 (current), 4.7 (retired) |
+| `kimi` | Kimi | `k-pro` 3.1 (current) · `k` 3 (current) |
+| `minimax` | MiniMax | `m` 4 (current), 3 (superseded) · `flash` 3.1 (current) |
+| `gemini` | Gemini | `carbon` 4 (current) · `neon` 4 (current) · `argon` 4 (current) · `pro` 3.1 (current) · `helium` 1 (current) · `hydrogen` 4 (current) · `flash` 3.8 (current), 3.7 (retired), 3.6 (retired) · `flash-lite` 3.5 (current) |
+| `mistral` | Mistral | `large` 4 (current) · `medium` 3.5 (current) · `small` 4 (current) · `flash` 5 (current) · `nano` 5 (current) · `devstral-small` 2 (current) |
+| `meta` | Meta | `muse-wonder` 1.0 (current) · `muse-spark` 1.3 (current) · `muse-ember` 1.1 (current) · `muse-glimmer` 1.5 (current) |
 
 `Model selected by` values:
 
@@ -1420,10 +1529,13 @@ string, but it has two very different consumers:
   each other: the assignee converges, the label is idempotent, and the field is
   last-writer-wins. A claim makes concurrent work discoverable by a human; it
   does not prevent it.
-- **The Claude Actions workflows — a fail-closed gate.** A run refuses to
-  start on a target that already carries any `claim:*` or `agent:*` label, and
-  says which one. That is enforcement, not advice, and it is why a stale claim
-  blocks mentions on that issue until somebody removes the label.
+- **The Claude Actions workflows — a fail-closed gate.** A `plan` or
+  `implement` run refuses to start on a target that already carries any
+  `claim:*` or `agent:*` label, and says which one. That is enforcement, not
+  advice, and it is why a stale claim blocks `plan` and `implement` mentions on
+  that target until somebody removes the label.
+  A `review` run on a claimed target goes ahead and leaves the label as it is,
+  because a review only reads and comments.
 
 The gap between the two is deliberate rather than unfinished: a workflow run
 has one entry point to gate, while an interactive session can start anywhere,
@@ -1498,14 +1610,16 @@ again in a token-free step that re-asserts it *before* any App token is
 minted — so a gap in the expression can never mint a credential.
 
 **Claim-aware, fail-closed.** After the sender gate passes and before the token
-is minted, the run acquires `claim:claude` on the target:
+is minted, the run checks the target's labels and acquires `claim:claude` where
+the target is free:
 
 | Situation | What the run does |
 |---|---|
 | Target is unclaimed and the label lands | claims it and runs |
 | Event has no issue or PR number | runs unclaimed — there is nothing to collide with |
-| Target already carries any `claim:*` or `agent:*` label | **refuses**, naming the held label and the remedy |
-| The label list cannot be read | **refuses** — it cannot prove the target is free |
+| Target already carries any `claim:*` or `agent:*` label, plan or implement | **refuses**, naming the held label and the remedy |
+| Target already carries any `claim:*` or `agent:*` label, review | runs, and neither adds nor removes a claim label — a review only reads and comments, so it is not a second worker |
+| The label list cannot be read | **refuses** — it cannot tell whether the target is free or held |
 | The label will not apply | **refuses** — it would work the target unmarked |
 
 Only ownership labels count (`claim:*` and the legacy `agent:*`): the Tier
@@ -1526,8 +1640,8 @@ acquire it, and never cleans it either.
 
 It is not a guarantee. Runner loss, a force-cancel, or the job cap firing can
 strand `claim:claude` with no cleanup at all, and a stranded claim blocks
-further mentions on that target until somebody removes the label by hand. That
-residual is accepted rather than reconciled by a workflow of its own.
+further `plan` and `implement` mentions on that target until somebody removes
+the label by hand. That residual is accepted rather than reconciled by a workflow of its own.
 
 Because acquiring is a read-then-add, the three workflows share one job-level
 `concurrency` group keyed on the target number, so two runs on the same issue

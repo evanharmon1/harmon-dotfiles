@@ -18,9 +18,10 @@ primary agent to adjudicate — the protocol and the loop caps live in AGENTS.md
    `printenv OPENAI_API_KEY | codex login --with-api-key` (billed API usage).
    Confirm with `codex login status`.
 3. **Trust the repo in Codex** when prompted on first run. The committed
-   `.codex/config.toml` raises the project-instruction budget to 64 KiB. Review
-   tasks explicitly select `gpt-6.1-sol` with high reasoning, independently of
-   the interactive default.
+   `.codex/config.toml` raises the project-instruction budget to 128 KiB. Review
+   tasks explicitly select `gpt-6.2-sol` with high reasoning, independently of
+   the interactive default. A flag or a policy file can name another model or
+   effort for one run (see [Finder and policy flags](#finder-and-policy-flags)).
 4. **For the automatic stop-gate only — the Claude Code codex plugin.** This
    repo's `.claude/settings.json` declares the `openai-codex` marketplace and
    enables `codex@openai-codex`, so Claude Code installs/offers the plugin
@@ -91,9 +92,9 @@ task challenge -- --base main focus on the update/migration path
 With no target flag, **both halves of the change are in scope**: the commits
 beyond the auto-detected base (`origin/HEAD`, else a local `main`/`master`)
 *and* the working tree. When both exist the prompt carries one manifest split
-into a `Committed changes` and an `Uncommitted changes` section, so the
-reviewer knows which diff to collect for each path; when only one exists it is
-reviewed on its own. If the base cannot be resolved at all, the run refuses
+into a `Committed changes` and an `Uncommitted changes` section, and the
+[embedded diff](#the-embedded-diff) is labelled the same way; when only one
+exists it is reviewed on its own. If the base cannot be resolved at all, the run refuses
 (exit 2) rather than falling back to the worktree half — a partial review that
 exits 0 is indistinguishable from a clean pass. The explicit flags stay narrow
 deliberately — `--base` is committed history only and `--uncommitted` is the
@@ -122,6 +123,222 @@ when the base has run *ahead* of its upstream rather than behind, and when the
 gap changes no files at all (a change and its revert) — the two scopes are
 byte-identical there, so there is nothing to warn about.
 
+### Finder and policy flags
+
+The dev-flow skills name the reviewer and the run's resolved policy on each
+Codex review. Keep the policy file outside the worktree, so that it does not
+become part of the reviewed change:
+
+```bash
+task challenge -- --finder codex-adversarial --policy ~/policy.json
+task review -- --finder codex-verification --policy ~/policy.json
+```
+
+- `--policy <file>` reads a resolved policy: the JSON that the vendored
+  `dev-flow-support` policy reader prints. The run takes the model and effort
+  that file gives the finder for this stage (`finder_models`). A relative path is
+  read from the directory the script is called in; a task runs it in the
+  repository root.
+- `--finder <slug>` names the finder this run fills. This script runs one finder
+  per stage, `codex-adversarial` for `challenge` and `codex-verification` for
+  `review`, and `--finder` accepts only that name: this repository has no runner
+  for any other. `--policy` behaves the same with or without it. Without
+  `--policy`, `--finder` is only checked, and the defaults apply.
+
+The dev-flow skills make the policy file and pass it; if you make one yourself,
+resolve it with the vendored reader from the merge base with the default branch,
+as `AGENTS.md` ("Rigor and Strategy") says, because a branch must not choose the
+model that reviews it. A repository without the vendored skills can use a file
+resolved elsewhere, or leave the flag out.
+
+For the model and the effort separately, the first of these that names a value
+wins: `--model` or `--reasoning`, then the policy file, then the script default.
+As shipped, the registry and policy name neither for the Codex finders, so the
+defaults apply. When either flag is given, the run says on stderr what it uses
+and where each value came from, before Codex starts:
+
+```text
+==> codex-adversarial: model gpt-6.2-sol [default — ...]; reasoning effort high [default — ...]
+```
+
+The run exits 2, before Codex starts, on a finder this script does not run, a
+finder the policy does not list for the stage, a finder the policy gives to
+another tool, a file that is missing, unreadable, or not a resolved policy, a
+policy the reader rejected (`cross_validation.errors`), a schema v3 policy, and
+a model name, effort, or other text value that is not valid. Exit status 2 is
+the script's own: plain `task` turns it into 201, and `task --exit-code` passes
+it on. `--policy` needs `jq`.
+
+### Read-only reviews
+
+A review is meant to read the change, not to run the project. The script asks for
+that in two ways, and no option or focus text removes either of them:
+
+- It starts `codex exec --sandbox read-only review`, unless your own Codex
+  configuration selects a [permission profile](#permission-profiles). The flag
+  sets the sandbox for the commands that Codex runs under it. Codex can still
+  read files and run commands that only read, but a command in this sandbox that
+  writes a file, in the repository or in the temporary directory, fails. During a
+  review Codex also refuses requests to run a command outside the sandbox. Allow
+  rules are an exception, described below.
+- The prompt ends with a rule not to run tests, builds or any other project
+  task. It comes after the focus text, the guidelines and the diff. If only a
+  test run could settle a finding, Codex says so in the finding.
+
+The rule in the prompt is an instruction to a model, so it lowers the chance of
+a test run but cannot exclude one. The read-only sandbox keeps such a run from
+leaving files behind, unless a Codex allow rule matches the command.
+
+An allow rule is a rule with `decision = "allow"`. Codex loads such rules from
+the `rules` folder of your Codex home directory, from the system's folder
+`/etc/codex/rules`, and from the repository itself if you have marked the
+repository as trusted. A command that matches an allow rule runs outside the
+sandbox, without a question, and can write files. The header still says
+`sandbox: read-only`. This was seen on 2026-12-26 with Codex 0.178.0 and
+0.180.0: with an allow rule for `touch`, that command created files in the
+repository and in the temporary directory, and a shell script with an allow rule
+wrote a file too. Writing commands that matched no rule still failed. This
+script does not change these rules, so an allow rule for a test or build command
+also applies during a review.
+
+A branch under review can therefore bring its own allow rule into a trusted
+repository, and a command that matches it can write files although the flag is
+set. This was also seen on 2026-12-26 with Codex 0.178.0 and 0.180.0. So check
+the repository's Codex rules before you review a branch that you do not trust.
+
+`--config sandbox_mode="read-only"` would not be enough. Where
+`/etc/codex/managed_config.toml` sets `sandbox_mode`, as the devcontainer image
+does, Codex ignores that override without saying so. The `--sandbox` flag works
+there and also wins over the user's own `config.toml`. It belongs to
+`codex exec` and must stand before `review`. Codex 0.178.0 and 0.180.0 were
+checked with real write attempts on 2026-12-26. To check another version, look
+for `sandbox: read-only` in the header that Codex prints at the start of a run.
+
+The read-only sandbox needs the same support from the system as Codex's other
+sandboxes. Where a container does not allow it, Codex cannot run any shell
+command during a review, and reviews from the embedded diff alone.
+
+#### Permission profiles
+
+A permission profile is a `[permissions.<name>]` table in the Codex
+configuration, and the key `default_permissions` selects it. A profile can
+forbid Codex to read some paths. The `--sandbox` flag would replace the profile,
+and Codex could then read those paths. So the script leaves the flag off when it
+finds that key in your own Codex configuration.
+
+The script looks for the key in these files, in every line but a comment:
+
+- `config.toml` in your Codex home directory, also where `CODEX_HOME` moves it
+- `/etc/codex/config.toml`
+- `/etc/codex/managed_config.toml`
+
+A note at the start of the review names the file. If one of these files exists
+but cannot be read, the script also leaves the flag off and says so. The rule in
+the prompt always stays.
+
+The script looks nowhere else. An organization can also send Codex settings
+through macOS device management or its cloud policies, and the script does not
+see a profile that is selected there. It passes the flag, the flag replaces that
+profile, and Codex can then read the paths that the profile forbids. The script
+prints no note about it. This is a known gap. Limits that the organization sets
+as a requirement, not as a setting, stay in force. If you also set
+`default_permissions` in your own Codex configuration, the script leaves the flag
+off. The gap is known from the source of Codex 0.180.0 and from a test on
+2026-12-26 with a stand-in for such a setting on Linux. It was not tried on a
+real Mac or with a real cloud policy.
+
+The script does not read a Codex configuration file inside the repository. The
+branch under review could change that file, and so choose the permissions for its
+own review. A profile that is selected only there is therefore replaced by the
+flag during a review. If you want to keep a profile, select it in your own Codex
+configuration.
+
+Codex itself still reads the repository's file if you have marked the repository
+as trusted. When your own profile keeps the flag off, a profile selected in that
+file replaces yours, also one that allows writes. This was seen on 2026-12-26
+with Codex 0.180.0. So check that file before you review a branch that you do
+not trust.
+
+An administrator can require a profile in `/etc/codex/requirements.toml`. The
+script does not read that file. Such a profile can stay in force whatever the
+script passes, also one that allows writes. The `sandbox:` line that Codex prints
+at the start of a review shows which sandbox is really in force. It does not show
+which paths a profile forbids Codex to read.
+
+Without the flag, only your profile can keep Codex from writing files during a
+review. A profile that should do that has to say so itself:
+
+```toml
+default_permissions = "fenced"
+
+[permissions.fenced]
+extends = ":read-only"
+
+[permissions.fenced.filesystem]
+"/path/to/private/files" = "deny"
+```
+
+On 2026-12-26, with Codex 0.180.0, a review with such a profile could not read
+the denied folder and could not write a file.
+
+Where a managed configuration sets `sandbox_mode`, as the devcontainer image
+does, a profile has no effect, with or without the flag. If you still select one
+there, the flag stays off and the managed mode decides what a review can write.
+
+### The embedded diff
+
+The prompt carries the diff itself, for exactly the scope the manifest lists,
+so Codex can review the change even where it is not allowed to run a shell.
+Codex may still read files for context where it can. For uncommitted work the
+diff has separate staged, unstaged, and untracked parts, and they come before
+the committed part. The run reports what it embedded:
+
+```text
+==> Embedded diff: 12 of 12 file diffs, 48211 bytes
+```
+
+The diff is limited to `CODEX_REVIEW_MAX_DIFF_BYTES` (default 400000; `0`
+removes the limit). A file whose diff does not fit is left out whole, and
+smaller files after it are still embedded. If no file fits, the first one is
+cut at a line boundary. The prompt and stderr both name:
+
+- every file left out or cut, with its size. The manifest still lists it, up
+  to the manifest's own 200-entry cap, and the reviewer is told to name each
+  one it could not review;
+- files git does not show as text: binary files, and files a `-diff` attribute
+  marks as binary;
+- untracked Git repositories and untracked links to directories, because what
+  they lead to is not in the diff. A scope that holds nothing but such paths
+  is refused, naming them.
+
+The Codex CLI refuses a prompt that is not valid UTF-8. Bytes in the diff that
+are not valid UTF-8 are shown as `�`, and a NUL byte as `?`. A change in such
+bytes may be invisible in the diff, so such a file must be read directly. The
+prompt and stderr say so, even if that file was then left out for its size,
+which is measured after the replacement. This check needs Node. Without it the run says so on
+stderr and sends the diff unchecked, and the CLI refuses the prompt if it holds
+such bytes.
+
+The diff shows content as Git would commit it, after clean filters such as Git
+LFS, so an LFS file appears as its pointer. A submodule shows only its commit
+ids, never its content.
+
+Read an `INCOMPLETE DIFF` note as a gap in the review unless the verdict covers
+those files. Raise the limit or review the change in parts. The CLI also has its
+own limit on prompt length and fails the run when the prompt exceeds it.
+
+The change under review is untrusted text inside the prompt. It sits between
+`BEGIN DIFF` and `END DIFF` lines that carry the diff's own content hash, which
+the diff cannot contain, and the prompt tells Codex to treat everything between
+them as data. That lowers the risk of a change steering its own review; it does
+not remove it, so findings and verdicts are still hypotheses to adjudicate.
+
+External diff drivers, textconv filters, colour, context size, and path
+prefixes are fixed, whatever the local Git configuration says. A diff that
+cannot be produced stops the run with exit 2 before Codex is invoked, and so
+does a working tree that has unresolved conflicts or whose file list changes
+while the diff is collected.
+
 ### Review guidelines
 
 Both modes send the repository's own reviewer instructions — review
@@ -141,9 +358,10 @@ review_focus    = ""   # likewise for the local review pass
 
 The prompt is assembled as the mode preamble, then the guidelines, then the
 severity scale, then the focus — the CLI's focus text when given, else the
-configured `*_focus` for the mode. With nothing configured and no conventional
-file, the prompt is the built-in text alone, byte for byte (the test holds a
-golden copy of it).
+configured `*_focus` for the mode — then the manifest and the embedded diff, and
+last the [reading-only rule](#read-only-reviews). With nothing configured and no
+conventional file, the instructions are the built-in text alone, byte for byte
+(the test holds a golden copy of the whole prompt).
 
 **Both the table and the file are read from the review's base revision, never
 the working tree** — the merge base for a branch-scoped review (explicit
@@ -152,8 +370,8 @@ parent for `--commit`, `HEAD` for `--uncommitted`. A change therefore cannot
 rewrite the instructions that review it: editing `docs/review-guidelines.md`
 or `[review_guidelines]` on the branch takes effect for the *next* branch,
 once it has merged. The policy reader is materialized from the same revision
-(`scripts/devflow-policy.mjs` here; the vendored `dev-flow-support` copy in a
-generated repository), for the same reason. A reader that predates the table
+(harmon-init's own reader in harmon-init; elsewhere the `dev-flow-support` copy,
+where that package is vendored), for the same reason. A reader that predates the table
 ignores it — the pinned harmon-devkit reader does until
 evanharmon1/harmon-devkit#1289 is released and pinned — and the finder then
 falls back to the conventional path at that revision, so the table can ship
@@ -163,11 +381,12 @@ before the reader projects it. The run says which copy governed:
 ==> Review guidelines: docs/review-guidelines.md at 1f7f961b
 ```
 
-A configured `file` that does not exist at the base revision is refused before
-Codex is invoked (exit 2); an unsafe path — absolute, option-like, a `..`
-segment, a backslash or NUL — is refused by the reader and the schema
-(`task test:devflow-config`). The validation rules and the reader's projection
-are in [devflow.md](devflow.md) under "Review guidelines".
+Where the reader knows the table, a configured `file` that does not exist at the
+base revision stops the run with exit 2, before Codex starts. An unsafe path —
+absolute, option-like, a `..` segment, a backslash or NUL — does not stop it:
+the runner prints a note and reads the conventional `docs/review-guidelines.md`.
+The schema refuses an unsafe path. The validation rules and the reader's
+projection are in [devflow.md](devflow.md) under "Review guidelines".
 
 ### Trusted runner for another checkout
 
@@ -315,15 +534,14 @@ Two things not to change when backgrounding:
   on.
 
 **Then leave the tree alone until it finishes.** `codex-review.sh` captures the
-file manifest at launch, but Codex collects the diffs itself as it runs — so
-editing, staging, or committing mid-review has it read a repository that no
-longer matches the manifest, and committing an initially dirty tree empties an
-explicit `--uncommitted` scope outright. Backgrounding buys polling, not
-parallel edits: if there is other work to do, do it after the verdict. Should
-you capture the output to a file, keep it under `git rev-parse --git-path`
-rather than in the worktree — for the same reason the deferred-findings
-sidecar lives there, a stray worktree file lands in the next bare
-`task challenge`'s scope as part of the change under review.
+file manifest and the diff at launch, but Codex reads the files around the
+change as it runs — so editing, staging, or committing mid-review has it read a
+repository that no longer matches the diff it was given. Backgrounding buys
+polling, not parallel edits: if there is other work to do, do it after the
+verdict. Should you capture the output to a file, keep it under
+`git rev-parse --git-path` rather than in the worktree — for the same reason
+the deferred-findings sidecar lives there, a stray worktree file lands in the
+next bare `task challenge`'s scope as part of the change under review.
 
 **Still running is not hung.** `codex exec` streams events as it works, so
 growing output is the liveness signal — poll it instead of inferring. Long
@@ -750,6 +968,16 @@ Adjudicate it; never disable the gate to get past a BLOCK.
   A recurring dump usually means the CLI is older than the API it is talking
   to — compare `codex --version` against the version your devcontainer image
   ships, and rebuild or pull a newer image if it lags.
+- **`WARNING: Codex reasoning effort mismatch`** — after every Codex run,
+  `codex-review.sh` prints
+  `Codex reasoning effort: requested=… effective=… source=… matched=…` on
+  stderr, right after this warning when there is one. `effective` is what
+  Codex's own start banner reported, or `unknown` when the banner gave no single
+  usable value. The review skill copies the line into the record of an
+  orchestrated pass and treats a pass without it as blocked, so keep it when you
+  capture a run. Codex can quote an older such line, so the last line that
+  begins with `Codex reasoning effort:` counts. A mismatch only warns and never
+  changes the exit status; the next entry covers the usual cause.
 - **A requested `-c` override is silently ignored, and the run header shows a
   different value** — if this repo ships the devcontainer, it installs two
   Codex config layers, and only one of them is overridable:
@@ -768,15 +996,21 @@ Adjudicate it; never disable the gate to get past a BLOCK.
   able to relax — and it is why model, reasoning effort, the project-doc
   budget, and the TUI status line live in the defaults layer instead. Pinning
   reasoning effort in the managed layer makes every worker dispatched at a
-  higher effort silently run at the pinned one.
+  higher effort silently run at the pinned one. The `--sandbox` flag of
+  `codex exec` can still make the sandbox stricter than the pinned mode, never
+  looser, which is how a review gets
+  [its read-only sandbox](#read-only-reviews).
+
+  Codex 0.180.0 introduced `--effort`, and the review script falls back to
+  `--config model_reasoning_effort=<level>` when older versions lack it.
 
   Read the run header rather than trusting the request — it reports what the
-  run will actually use:
+  run will actually use (this example requires Codex 0.180.0 or later):
 
   ```sh
   # 2>&1 is load-bearing: codex exec writes the run header to stderr and only
   # the assistant's reply to stdout, so a stdout-only pipeline prints nothing.
-  codex exec -c 'model_reasoning_effort="xhigh"' --skip-git-repo-check \
+  codex exec --effort xhigh --skip-git-repo-check \
       'Reply with exactly: ok' 2>&1 | grep -iE '^model:|reasoning effort'
   ```
 

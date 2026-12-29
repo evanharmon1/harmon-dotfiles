@@ -125,7 +125,7 @@ same `task` targets as local hooks.
 | Workflow | Purpose |
 |---|---|
 | `build.yml` | check, repo-guards, security → aggregate `verify` gate |
-| `claude-plan/implement/review.yml` | Mention-only: an `@claude` mention naming `plan`/`implement`/`review` from an authorized sender; each run holds `claim:claude` |
+| `claude-plan/implement/review.yml` | Mention-only: an `@claude` mention naming `plan`/`implement`/`review` from an authorized sender; each run holds `claim:claude`, except a review of a target that is already claimed |
 | `release.yml` | release-please maintains a release PR; merging it cuts the release |
 
 Branch protection: `main` requires a PR with code-owner approval and the
