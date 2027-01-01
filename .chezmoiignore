@@ -58,6 +58,11 @@ Library/**
 .config/karabiner/karabiner.json
 # macOS-only: disk cleanup script (macOS cache locations and tools)
 .local/bin/disk-cleanup.sh
+# macOS-only: the Mac update sweep (mas, mackup, caffeinate) and two utilities
+# that need macOS commands (system_profiler) or Homebrew's gsed
+.local/bin/updateMac.sh
+.local/bin/getSystemInfo.sh
+.local/bin/move_line_to_bottom.sh
 {{- end }}
 
 {{- if ne .chezmoi.os "linux" }}

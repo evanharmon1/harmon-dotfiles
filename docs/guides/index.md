@@ -29,5 +29,11 @@ Calm, repeatable how-tos read *in advance* (the crisis counterpart is
 - [disk-cleanup.md](disk-cleanup.md) — reclaiming Mac disk space with
   `task clean:disk` (levels 1–3) and `task clean:disk:report`: what each level
   clears, what is never touched, and how the steps guard themselves.
+- [update-mac.md](update-mac.md) — keeping a Mac current with `updateMac.sh`:
+  what a run does, which failures fail it, where the logs are, and optional
+  Pushover notifications.
+- [new-mac.md](new-mac.md) — the checklist for a new Mac, from a fresh macOS
+  install through Homebrew, these dotfiles and packages to the settings that
+  have to be set by hand.
 
 TODO: add more guides, e.g. "local development setup", "add a feature", "how X works".
